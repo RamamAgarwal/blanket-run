@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Blanket Run - stock, needs and volunteer runs for a winter blanket drive.
+
+Parameters:
+  DemoMode:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: When true, anyone with the address can reset the data to the sample night.
+  ClaimMinutes:
+    Type: Number
+    Default: 45
+    MinValue: 1
+    Description: How long a volunteer has to pick up a bundle after claiming it.
+  WebOrigin:
+    Type: String
+    Default: "*"
+    Description: Address of the web page, for example https://main.abc123.amplifyapp.com
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    CodeUri: backend/
+    MemorySize: 512
+    Timeout: 20
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Table
+        CLAIM_MINUTES: !Ref ClaimMinutes
+        DEMO_MODE: !Ref DemoMode
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      # Only clears out old request IDs. Claim expiry does not depend on this.
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref WebOrigin]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type]
+      # The page has no login, so limit how fast anyone can call it.
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 20
+        ThrottlingBurstLimit: 40
+
+  GetBoardFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.get_board
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: "/board" } }
+
+  ClaimFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.claim
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/runs" } }
+
+  PickUpFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.pick_up
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/runs/{run_id}/pickup" } }
+
+  DeliverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.deliver
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/runs/{run_id}/deliver" } }
+
+  CancelFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.cancel
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/runs/{run_id}/cancel" } }
+
+  RerouteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.reroute
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/runs/{run_id}/reroute" } }
+
+  SetNeedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.set_need
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/needs" } }
+
+  DonateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.donate
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/donations" } }
+
+  ResetDemoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.reset_demo
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/demo/reset" } }
+
+Outputs:
+  ApiUrl:
+    Description: Put this in frontend/config.js
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}"

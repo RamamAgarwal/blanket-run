@@ -1,0 +1,5 @@
+# Only needed on a laptop. Lambda already includes boto3.
+boto3==1.45.2
+pytest==9.2.0
+PyYAML==6.0.5
+cfn-lint==1.63.0

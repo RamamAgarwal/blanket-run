@@ -1,0 +1,9 @@
+# DynamoDB Local: the real DynamoDB API on this laptop, with no AWS account.
+# It keeps everything in memory, so stopping it clears the data.
+name: blanket-run
+services:
+  dynamodb:
+    image: amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    ports:
+      - "127.0.0.1:8000:8000"
