@@ -1,0 +1,565 @@
+"use strict";
+
+/* Blanket Run, the web page. No build step and no libraries.
+   It asks the API for the whole board every few seconds and draws one of four
+   screens from it. All rules live in the API; this page only explains them. */
+
+const REFRESH_MS = 4000;
+const SCREENS = { board: "Board", run: "My run", shelter: "Shelter", point: "Collection point" };
+
+const state = {
+  board: null,
+  screen: "board",
+  me: { run: recall("run"), shelter: recall("shelter"), point: recall("point") }, // who you are on each screen
+  form: {}, // what you have typed or chosen, kept while the page redraws
+  notice: null,
+  busy: false,
+  offline: false,
+  confirmReset: false,
+};
+
+// ------------------------------------------------------------------ helpers
+
+/** h("p.quiet", {title: "x"}, "text", child) makes an element. Text is always safe. */
+function h(spec, ...children) {
+  const [tag, ...classes] = spec.split(".");
+  const node = document.createElement(tag);
+  if (classes.length) node.className = classes.join(" ");
+  const first = children[0];
+  if (first && typeof first === "object" && !Array.isArray(first) && !(first instanceof Node)) {
+    for (const [key, value] of Object.entries(children.shift())) {
+      if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key === "style") node.style.cssText = value;
+      else if (key === "value" || key === "disabled" || key === "selected") node[key] = value;
+      else if (value !== null && value !== undefined && value !== false) node.setAttribute(key, value);
+    }
+  }
+  node.append(...children.flat(3).filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+
+// Kept per tab, so two tabs can be two different volunteers.
+function recall(key) {
+  try { return sessionStorage.getItem("blanket-run-" + key) || ""; } catch { return ""; }
+}
+function remember(key, value) {
+  state.me[key] = value;
+  try { sessionStorage.setItem("blanket-run-" + key, value); } catch { /* private mode */ }
+}
+
+const byId = (list, id) => list.find((x) => x.sk === id);
+const point = (id) => byId(state.board.points, id);
+const shelter = (id) => byId(state.board.shelters, id);
+const time = (seconds) =>
+  new Date(seconds * 1000).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+
+function kind(item, size, quantity = 0) {
+  const names = state.board.catalogue[item];
+  return `${size} ${quantity === 1 ? names.one : names.many}`;
+}
+const count = (quantity, item, size) => `${quantity} ${kind(item, size, quantity)}`;
+const sentence = (text) => text[0].toUpperCase() + text.slice(1);
+
+function km(a, b) {
+  const rad = (d) => (d * Math.PI) / 180;
+  const [la1, lo1, la2, lo2] = [a.lat, a.lng, b.lat, b.lng].map((v) => rad(Number(v)));
+  const s = Math.sin((la2 - la1) / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin((lo2 - lo1) / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.sqrt(s));
+}
+
+// ------------------------------------------------------------ talking to the API
+
+let newestRefresh = 0;
+let lastDrawn = "";
+
+async function refresh({ force = false } = {}) {
+  const mine = ++newestRefresh;
+  try {
+    const answer = await fetch(API_BASE + "/board", { signal: AbortSignal.timeout(12000) });
+    if (!answer.ok) throw new Error("board " + answer.status);
+    const board = await answer.json();
+    if (mine !== newestRefresh) return; // a newer answer is already on its way
+    state.board = board;
+    state.offline = false;
+  } catch {
+    if (mine !== newestRefresh) return;
+    state.offline = true;
+  }
+  drawAlerts();
+  drawNav();
+  // Redraw only when something changed, and never under a finger or an open list.
+  const { now, ...rest } = state.board || {};
+  const picture = JSON.stringify([rest, Math.floor(now / 60)]);
+  const editing = document.activeElement?.matches("main select, main input");
+  if (force || (picture !== lastDrawn && !editing && !pointerDown)) {
+    lastDrawn = picture;
+    drawMain();
+  }
+}
+
+let pointerDown = false;
+addEventListener("pointerdown", () => { pointerDown = true; });
+for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => setTimeout(() => { pointerDown = false; }, 50));
+
+function newRequestId() {
+  // Not crypto.randomUUID: phones only allow that over https, and local testing is http.
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/* Every tap gets a request ID. If the network drops, the same ID is sent again, so
+   the API can tell "the same tap, repeated" from "a second tap" and never acts twice.
+   The ID is only thrown away once the API has given a definite answer. */
+const unanswered = new Map();
+
+async function act(path, body) {
+  if (state.busy) return null;
+  const tap = path + JSON.stringify(body);
+  if (!unanswered.has(tap)) unanswered.set(tap, newRequestId());
+  state.busy = true;
+  state.notice = null;
+  draw();
+  let result = null;
+  for (let attempt = 0; attempt < 3 && !result; attempt++) {
+    if (attempt) await new Promise((done) => setTimeout(done, 700 * attempt));
+    try {
+      const answer = await fetch(API_BASE + path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, request_id: unanswered.get(tap) }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (answer.status >= 500 || answer.status === 429) continue;
+      result = { ok: answer.ok, ...(await answer.json()) };
+      unanswered.delete(tap);
+    } catch { /* no connection: go round again with the same request ID */ }
+  }
+  state.busy = false;
+  state.notice = result
+    ? { kind: result.ok ? "yes" : "no", text: sentence(result.message), offer: result.next_best }
+    : { kind: "no", text: "We could not reach the board, so we do not know if that worked. Tap again: it will not count twice." };
+  await refresh({ force: true });
+  return result;
+}
+
+// ------------------------------------------------------------------ drawing
+
+function draw() {
+  drawNav();
+  drawAlerts();
+  drawMain();
+}
+
+function drawMain() {
+  if (!state.board) {
+    if (state.offline) main().replaceChildren(h("p", "The board is not answering. This page will keep trying."));
+    return;
+  }
+  const focused = document.activeElement?.id;
+  main().replaceChildren(...{ board: boardScreen, run: runScreen, shelter: shelterScreen, point: pointScreen }[state.screen]().filter(Boolean));
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+  drawFoot();
+}
+const main = () => document.getElementById("main");
+
+const myRuns = () => state.board?.runs.filter((r) => r.volunteer_id === state.me.run) ?? [];
+const myFlagged = () => (state.me.run ? myRuns().filter((r) => r.flag) : []);
+
+function drawNav() {
+  document.getElementById("nav").replaceChildren(
+    ...Object.entries(SCREENS).map(([id, name]) =>
+      h("a", { href: "#" + id, "aria-current": state.screen === id ? "page" : null },
+        h("span", name, id === "run" && myFlagged().length > 0 && h("span.dot", { role: "img", "aria-label": "needs your attention" })))),
+  );
+  document.title = (myFlagged().length ? "(!) " : "") + SCREENS[state.screen] + " · Blanket Run";
+}
+
+let alertsDrawn = "";
+function drawAlerts() {
+  const flagged = state.screen === "run" ? [] : myFlagged();
+  const picture = JSON.stringify([state.offline, state.notice, state.busy, flagged]);
+  if (picture === alertsDrawn) return; // so screen readers do not hear it twice
+  alertsDrawn = picture;
+  const { notice } = state;
+  document.getElementById("alerts").replaceChildren(
+    ...[
+      state.offline && state.board &&
+        h("div.notice.warn", h("p", `No connection. This is the board as it was at ${time(state.board.now)}.`)),
+      flagged.length > 0 &&
+        h("div.notice.warn", h("p", "A shelter changed its request while you were on the way."),
+          button("See your run", () => { location.hash = "run"; })),
+      notice &&
+        h(`div.notice.${notice.kind}`,
+          h("p", notice.text, notice.offer &&
+            ` Next best: ${notice.offer.label} at ${notice.offer.point_name}, for ${notice.offer.shelter_name}.`),
+          h("div.row",
+            notice.offer && state.screen === "run" &&
+              button("Claim this one instead", () => claim(notice.offer.bundle_id, notice.offer.shelter_id), "main"),
+            button("Close", () => { state.notice = null; drawAlerts(); }, "plain"))),
+    ].filter(Boolean),
+  );
+}
+
+function drawFoot() {
+  const foot = document.getElementById("foot");
+  if (!state.board.demo_mode) return foot.replaceChildren();
+  foot.replaceChildren(
+    h("p.quiet", "Demo with made-up people and places. No login: anyone can act as anyone."),
+    state.confirmReset
+      ? h("div.row",
+          button("Yes, wipe everything and start again", async () => { state.confirmReset = false; state.form = {}; await act("/demo/reset", {}); }),
+          button("Keep it", () => { state.confirmReset = false; drawFoot(); }, "plain"))
+      : button("Reset sample data", () => { state.confirmReset = true; drawFoot(); }, "plain"),
+  );
+}
+
+// ------------------------------------------------------------- shared pieces
+
+function button(text, work, look = "", extra = {}) {
+  return h("button" + (look && "." + look), { type: "button", onclick: work, disabled: state.busy, ...extra }, text);
+}
+
+/** A list to choose from. options: [[value, text]] */
+function chooser(id, label, options, value, onpick, empty) {
+  return h("label", label,
+    h("select", { id, disabled: state.busy, onchange: (e) => { const v = e.target.value; e.target.blur(); onpick(v); } },
+      empty && h("option", { value: "", selected: !value }, empty),
+      options.map(([v, text]) => h("option", { value: v, selected: v === value }, text))));
+}
+
+function whoAmI(key, label, people) {
+  return chooser("who-" + key, label, people, state.me[key], (v) => { remember(key, v); state.notice = null; draw(); }, "Choose…");
+}
+
+/** A whole-number box with minus and plus. Redraws so hints beside it stay right. */
+function numberBox(id, label, fallback, { min, max, step = 1 }) {
+  const value = state.form[id] ?? fallback;
+  const set = (v) => { state.form[id] = v; drawMain(); };
+  const move = (by) => set(Math.min(max, Math.max(min, (Number(value) || 0) + by)));
+  return h("label", { for: id }, label,
+    h("div.stepper",
+      button("−", () => move(-step), "", { "aria-label": `${step} fewer`, id: id + "-less" }),
+      h("input", { id, type: "number", inputmode: "numeric", min, max, step: 1, value, disabled: state.busy, oninput: (e) => set(e.target.value) }),
+      button("+", () => move(step), "", { "aria-label": `${step} more`, id: id + "-more" })));
+}
+const whole = (value, min, max) => /^\d+$/.test(String(value)) && Number(value) >= min && Number(value) <= max;
+
+/** Bundles that are alike, shown as one line: same place, same thing, same number. */
+function alike(bundles) {
+  const groups = new Map();
+  for (const b of bundles) {
+    const key = [b.point_id, b.item, b.size, b.quantity].join("|");
+    groups.set(key, [...(groups.get(key) || []), b]);
+  }
+  return [...groups.values()].sort((a, b) =>
+    a[0].item.localeCompare(b[0].item) || a[0].size.localeCompare(b[0].size) || b[0].quantity - a[0].quantity);
+}
+const ready = () => state.board.bundles.filter((b) => b.status === "available");
+const onTheWay = (need) =>
+  state.board.runs.filter((r) => r.need === need.sk).reduce((sum, r) => sum + r.quantity, 0);
+
+const tag = (id) => h("span.tag", { title: "Written on the bundle's label" }, "Tag " + id);
+
+// ------------------------------------------------------------- screen: Board
+
+function boardScreen() {
+  const { points, shelters, runs, events } = state.board;
+  return [
+    h("div.panel",
+      h("h1", "Warm things, carried to where they are needed tonight"),
+      h("p", "Donated blankets and jackets wait at collection points. Shelters say what they need. Volunteers claim a bundle and carry it over."),
+      h("div.roles",
+        h("a", { href: "#run" }, h("b", "I can carry a bundle"), h("span.quiet", "Claim one and take it to a shelter")),
+        h("a", { href: "#shelter" }, h("b", "I run a shelter"), h("span.quiet", "Say what you need, or change it")),
+        h("a", { href: "#point" }, h("b", "I have donations"), h("span.quiet", "Add them at a collection point")))),
+    stockSum(),
+    h("div.columns.three",
+      h("section.panel", h("h2", "Ready to collect"),
+        points.map((p) => {
+          const groups = alike(ready().filter((b) => b.point_id === p.sk));
+          return h("div.place", h("header", h("h3", p.name), h("span.quiet", p.area)),
+            groups.length
+              ? h("ul.lines", groups.map((g) => h("li", h("div.split",
+                  h("span", sentence(kind(g[0].item, g[0].size))),
+                  h("b.number", g.length === 1 ? `1 bundle of ${g[0].quantity}` : `${g.length} bundles of ${g[0].quantity}`)))))
+              : h("p.quiet", "Nothing in stock here."));
+        })),
+      h("section.panel", h("h2", "What shelters need"), shelters.map(shelterNeeds)),
+      h("section.panel", h("h2", "On the road"),
+        h("div.place", runs.length
+          ? h("ul.lines", runs.map((r) => h("li",
+              h("div.split", h("b", r.volunteer_name), h("span.quiet", r.status === "claimed" ? `must pick up by ${time(r.expires_at)}` : "picked up")),
+              h("span", `${sentence(count(r.quantity, r.item, r.size))} from ${point(r.point_id).name} to ${shelter(r.shelter_id).name}`),
+              r.flag && h("span.quiet", "The shelter needs less now. Waiting for the volunteer to choose."))))
+          : h("p.quiet", "Nobody is carrying anything right now.")),
+        h("h2", "Latest"),
+        h("div.place", events.length
+          ? h("ul.lines", events.slice(0, 8).map((e) => h("li", h("span", h("b", e.who), " ", e.text), h("span.quiet.number", time(e.at)))))
+          : h("p.quiet", "Nothing has happened yet.")))),
+  ];
+}
+
+function stockSum() {
+  const t = state.board.totals;
+  const part = (n, label, colour) => h("div", { style: `--k: var(--${colour})` }, h("b.number", String(n)), h("span", label));
+  return h("section.sum", { "aria-label": "Stock count" },
+    h("div.equation",
+      part(t.donated, "donated", "ink"), h("i", "="),
+      part(t.in_stock, "in stock", "stock"), h("i", "+"),
+      part(t.on_the_road, "on the road", "road"), h("i", "+"),
+      part(t.delivered, "delivered", "done")),
+    h("div.blanket", { "aria-hidden": "true" },
+      h("div.fill-stock", { style: `flex: ${t.in_stock} 0 0` }),
+      h("div.fill-road", { style: `flex: ${t.on_the_road} 0 0` }),
+      h("div.fill-done", { style: `flex: ${t.delivered} 0 0` })),
+    t.holds
+      ? h("p.verdict", "Every item is accounted for.")
+      : h("p.verdict.bad", `These do not add up: ${t.in_stock + t.on_the_road + t.delivered} counted, ${t.donated} donated. Please tell the organisers.`));
+}
+
+function needSummary(n) {
+  const coming = onTheWay(n);
+  return `${n.needed} wanted, ${n.delivered} delivered, ${coming} on the way`;
+}
+
+function shelterNeeds(s) {
+  const needs = state.board.needs.filter((n) => n.shelter_id === s.sk);
+  return h("div.place", h("header", h("h3", s.name), h("span.quiet", s.area)),
+    needs.length
+      ? h("ul.lines", needs.map((n) => h("li",
+          h("div.split", h("span", sentence(kind(n.item, n.size))), needStatus(n)),
+          needBar(n),
+          h("span.quiet.number", needSummary(n)))))
+      : h("p.quiet", "No requests yet."));
+}
+
+function needStatus(n) {
+  if (n.still_needed > 0) return h("b.number", `${n.still_needed} more needed`);
+  if (n.still_needed === 0) return h("span", "Covered");
+  return h("b.number", onTheWay(n) ? `${-n.still_needed} too many coming` : `${-n.still_needed} more than asked`);
+}
+
+function needBar(n) {
+  return h("div.bar", { "aria-hidden": "true" },
+    h("div.fill-done", { style: `flex: ${n.delivered} 0 0` }),
+    h("div.fill-road", { style: `flex: ${onTheWay(n)} 0 0` }),
+    h("div", { style: `flex: ${Math.max(0, n.still_needed)} 0 0` }));
+}
+
+// ------------------------------------------------------------ screen: My run
+
+const claim = (bundle_id, shelter_id) => act("/runs", { volunteer_id: state.me.run, bundle_id, shelter_id });
+
+function runScreen() {
+  const me = byId(state.board.volunteers, state.me.run);
+  const runs = me ? myRuns() : [];
+  return [
+    h("div.panel",
+      h("h1", !me ? "Who is carrying?" : runs.length ? `Your run, ${me.name}` : `Choose a bundle, ${me.name}`),
+      whoAmI("run", "Your name", state.board.volunteers.map((v) => [v.sk, v.name])),
+      !me && h("p.quiet", "Pick your name to claim a bundle. There is no password in this version.")),
+    ...runs.map(runCard),
+    h("section.panel",
+      runs.length > 0 && h("h2", "Carry another bundle"),
+      me && h("p.quiet", `A claim holds the bundle for ${state.board.claim_minutes} minutes. If you have not picked it up by then, someone else can take it.`),
+      state.board.points.map((p) => claimList(p, me))),
+  ];
+}
+
+function claimList(p, me) {
+  const groups = alike(ready().filter((b) => b.point_id === p.sk));
+  if (!groups.length) return null;
+  return h("div.place", h("header", h("h3", p.name), h("span.quiet", p.area)),
+    h("ul.lines", groups.map((group) => {
+      const b = group[0];
+      const id = ["to", p.sk, b.item, b.size, b.quantity].join("-");
+      const asking = state.board.needs.filter((n) => n.item === b.item && n.size === b.size && n.still_needed > 0);
+      const places = asking.filter((n) => n.still_needed >= b.quantity)
+        .map((n) => ({ ...n, place: shelter(n.shelter_id), km: km(p, shelter(n.shelter_id)) }))
+        .sort((x, y) => x.km - y.km);
+      const chosen = places.find((n) => n.shelter_id === state.form[id]) || places[0];
+      return h("li", h("div.pick",
+        h("div", h("b", sentence(count(b.quantity, b.item, b.size))),
+          h("div.row", tag(b.sk), group.length > 1 && h("span.quiet", `${group.length - 1} more like this`)),
+          chosen && h("p.quiet", `${chosen.place.name} needs ${chosen.still_needed} more.`)),
+        chosen
+          ? chooser(id, "Take it to", places.map((n) => [n.shelter_id, `${n.place.name}, ${n.km.toFixed(1)} km`]),
+              chosen.shelter_id, (v) => { state.form[id] = v; drawMain(); })
+          : h("p.quiet", asking.length ? `Shelters need fewer than ${b.quantity} of these.` : "No shelter needs these right now."),
+        chosen && button("Claim", () => claim(b.sk, chosen.shelter_id), "main", {
+          disabled: state.busy || !me, id: "claim-" + id,
+          "aria-label": `Claim ${count(b.quantity, b.item, b.size)} at ${p.name}`,
+        })));
+    })));
+}
+
+function runCard(r) {
+  const from = point(r.point_id), to = shelter(r.shelter_id);
+  const picked = r.status === "picked_up";
+  const minutes = Math.max(0, Math.ceil((r.expires_at - state.board.now) / 60));
+  const send = (what, extra = {}) => act(`/runs/${r.sk}/${what}`, { volunteer_id: r.volunteer_id, version: r.version, ...extra });
+  const boxId = "hand-" + r.sk;
+  const handed = state.form[boxId] ?? r.quantity;
+  const fine = whole(handed, 1, r.quantity);
+  return h("section.run",
+    h("div.split", h("h2", sentence(count(r.quantity, r.item, r.size))), tag(r.bundle_id)),
+    h("ol.steps", { style: "list-style: none; margin: 0; padding: 0" },
+      h("li.past", picked ? {} : { "aria-current": "step" }, "Claimed"),
+      h(picked ? "li.past" : "li", picked ? { "aria-current": "step" } : {}, "Picked up"),
+      h("li", "Delivered")),
+    r.flag && changeOfPlan(r, to, send),
+    h("div.route",
+      h("div", h("p.quiet", "Collect from"), h("h3", from.name), h("p", from.area)),
+      h("div", h("p.quiet", `Take to, ${km(from, to).toFixed(1)} km from the collection point`), h("h3", to.name), h("p", to.area))),
+    picked
+      ? h("div.panel",
+          h("div.row",
+            numberBox(boxId, "How many did you hand over?", r.quantity, { min: 1, max: r.quantity }),
+            button("Mark delivered", () => send("deliver", { quantity: Number(handed) }), "main", { disabled: state.busy || !fine, id: "deliver-" + r.sk })),
+          !fine ? h("p.quiet", `Enter a number from 1 to ${r.quantity}.`)
+            : Number(handed) < r.quantity && h("p.quiet", `The other ${r.quantity - handed} go back into stock at ${from.name}. Please take them there.`),
+          h("div", button(`I brought it all back to ${from.name}`, () => send("cancel"), "plain")))
+      : h("div.panel",
+          h("p", `Pick it up by ${time(r.expires_at)}, ${minutes} ${minutes === 1 ? "minute" : "minutes"} from now.`),
+          h("div.row",
+            button("I have picked it up", () => send("pickup"), "main", { id: "pickup-" + r.sk }),
+            button("Give up this claim", () => send("cancel"), "plain"))));
+}
+
+function changeOfPlan(r, to, send) {
+  const need = byId(state.board.needs, r.need);
+  const { offer, too_many } = r.flag;
+  const what = kind(r.item, r.size);
+  return h("div.change", { role: "alert" },
+    h("h3", "Change of plan"),
+    h("p", `${to.name} now wants ${need.needed} ${what}` +
+      (need.previous_needed > need.needed ? ` instead of ${need.previous_needed}` : "") +
+      `. ${too_many === r.quantity ? "Your bundle is" : `${too_many} of your ${r.quantity} are`} no longer needed there.`),
+    offer
+      ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km from ${to.name}.`),
+         h("div.row", button(`Go to ${offer.shelter_name} instead`, () => send("reroute", { shelter_id: offer.shelter_id }), "main", { id: "reroute-" + r.sk }))]
+      : h("p", `No other shelter needs a full bundle of ${what} right now. ` +
+          (r.status === "picked_up" ? "Deliver what they will take, or bring it back." : "You can give up this claim.")));
+}
+
+// ----------------------------------------------------------- screen: Shelter
+
+function shelterScreen() {
+  const { shelters, needs, catalogue } = state.board;
+  const s = shelter(state.me.shelter);
+  const heading = h("div.panel",
+    h("h1", s ? s.name : "Which shelter are you?"),
+    whoAmI("shelter", "Your shelter", shelters.map((x) => [x.sk, `${x.name}, ${x.area}`])),
+    s && h("p", "Keep these numbers right and volunteers will follow them. If you need less, lower the total: anyone already on the way is sent somewhere else."));
+  if (!s) return [heading];
+
+  const mine = needs.filter((n) => n.shelter_id === s.sk);
+  const kinds = Object.entries(catalogue).flatMap(([item, c]) => c.sizes.map((size) => [item, size]));
+  const unasked = kinds.filter(([item, size]) => !mine.some((n) => n.item === item && n.size === size));
+  const save = async (item, size, needed, id) => {
+    const result = await act("/needs", { shelter_id: s.sk, item, size, needed });
+    if (!result?.ok) return;
+    delete state.form[id];
+    const names = result.flagged.map((f) => f.volunteer_name);
+    if (names.length) state.notice = { kind: "yes", text: `Saved. ${names.join(" and ")} will be told, because more is on the way than you need now.` };
+    draw();
+  };
+
+  const newKey = unasked.some((k) => k.join("|") === state.form.newKind) ? state.form.newKind : unasked[0]?.join("|");
+  return [
+    heading,
+    h("section.panel", h("h2", "What you have asked for"),
+      mine.length ? mine.map((n) => needEditor(n, save)) : h("p.quiet", "Nothing yet. Add your first request below.")),
+    newKey && h("section.panel", h("h2", "Ask for something else"),
+      h("div.place", h("div.row",
+        chooser("new-kind", "Item", unasked.map(([item, size]) => [`${item}|${size}`, sentence(kind(item, size))]), newKey,
+          (v) => { state.form.newKind = v; drawMain(); }),
+        numberBox("new-need", "How many", 5, { min: 1, max: 1000, step: 5 }),
+        button("Ask", () => save(...newKey.split("|"), Number(state.form["new-need"] ?? 5), "new-need"), "main",
+          { id: "ask", disabled: state.busy || !whole(state.form["new-need"] ?? 5, 1, 1000) })))),
+  ];
+}
+
+function needEditor(n, save) {
+  const id = "need-" + n.sk;
+  const typed = state.form[id] ?? n.needed;
+  const ok = whole(typed, n.delivered, 1000);
+  const changed = String(typed) !== String(n.needed);
+  const coming = onTheWay(n);
+  const extra = n.delivered + coming - Number(typed);
+  return h("div.place",
+    h("div.split", h("h3", sentence(kind(n.item, n.size))), needStatus(n)),
+    needBar(n),
+    h("p.quiet.number", needSummary(n)),
+    h("div.row",
+      numberBox(id, "Total you want, including delivered", n.needed, { min: n.delivered, max: 1000, step: 5 }),
+      button("Save", () => save(n.item, n.size, Number(typed), id), "main", { id: "save-" + n.sk, disabled: state.busy || !changed || !ok })),
+    !ok ? h("p.quiet", n.delivered ? `Enter ${n.delivered} or more. ${n.delivered} have already arrived.` : "Enter a whole number, up to 1000.")
+      : changed && coming > 0 && extra > 0 && h("p.quiet", `${coming} are on the way, so ${Math.min(extra, coming)} will be sent elsewhere.`));
+}
+
+// -------------------------------------------------- screen: Collection point
+
+function pointScreen() {
+  const { points, catalogue, bundle_size: five, max_donation: most, runs } = state.board;
+  const p = point(state.me.point);
+  const heading = h("div.panel",
+    h("h1", p ? p.name : "Which collection point are you?"),
+    whoAmI("point", "Your collection point", points.map((x) => [x.sk, `${x.name}, ${x.area}`])));
+  if (!p) return [heading];
+
+  const kinds = Object.entries(catalogue).flatMap(([item, c]) => c.sizes.map((size) => `${item}|${size}`));
+  const chosen = state.form.giveKind || kinds[0];
+  const [item, size] = chosen.split("|");
+  const typed = state.form.give ?? 10;
+  const ok = whole(typed, 1, most);
+  const full = Math.floor(typed / five), rest = typed % five;
+  const packs = [full && `${full} ${full === 1 ? "bundle" : "bundles"} of ${five}`, rest && `1 bundle of ${rest}`].filter(Boolean).join(" and ");
+  const add = async () => {
+    const result = await act("/donations", { point_id: p.sk, item, size, quantity: Number(typed) });
+    if (!result?.ok) return;
+    delete state.form.give;
+    state.notice = { kind: "yes", text: `${sentence(result.message)} Write these tags on them: ${result.bundle_ids.join(", ")}.` };
+    draw();
+  };
+
+  const here = ready().filter((b) => b.point_id === p.sk);
+  const waiting = runs.filter((r) => r.point_id === p.sk && r.status === "claimed");
+  return [
+    heading,
+    h("section.panel", h("h2", "Add a donation"),
+      h("div.place",
+        h("div.row",
+          chooser("give-kind", "Item", kinds.map((k) => [k, sentence(kind(...k.split("|")))]), chosen, (v) => { state.form.giveKind = v; drawMain(); }),
+          numberBox("give", "How many", 10, { min: 1, max: most, step: 5 }),
+          button("Add to stock", add, "main", { id: "add", disabled: state.busy || !ok })),
+        h("p.quiet", ok ? `Pack them as ${packs}, so one person can carry each.` : `Enter a whole number from 1 to ${most}.`))),
+    h("div.columns",
+      h("section.panel", h("h2", "Hand over to"),
+        h("div.place", waiting.length
+          ? h("ul.lines", waiting.map((r) => h("li", h("div.split", h("b", r.volunteer_name), tag(r.bundle_id)),
+              h("span", `${sentence(count(r.quantity, r.item, r.size))}, coming before ${time(r.expires_at)}`))))
+          : h("p.quiet", "No volunteer is on the way to you right now."))),
+      h("section.panel", h("h2", "In stock here"),
+        h("div.place", here.length
+          ? h("ul.lines", alike(here).map((g) => h("li", h("div.split", h("span", sentence(kind(g[0].item, g[0].size))),
+              h("b.number", `${g.length} × ${g[0].quantity}`)), h("div.row", g.map((b) => tag(b.sk))))))
+          : h("p.quiet", "Nothing in stock. Add a donation above."))),
+    ),
+  ];
+}
+
+// -------------------------------------------------------------------- start
+
+function openScreen() {
+  const wanted = location.hash.slice(1);
+  if (wanted === "main") return; // the skip link
+  state.screen = SCREENS[wanted] ? wanted : "board";
+  state.notice = null;
+  draw();
+  scrollTo(0, 0);
+}
+addEventListener("hashchange", openScreen);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+setInterval(() => { if (!document.hidden && !state.busy) refresh(); }, REFRESH_MS);
+openScreen();
+refresh({ force: true });
