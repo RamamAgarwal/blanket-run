@@ -72,6 +72,8 @@ def test_endless_conflicts_say_busy_and_change_nothing(world, monkeypatch):
 
 def test_the_loser_is_offered_the_next_best_bundle(world):
     first, second = world.stock(10)
+    for _ in range(5):
+        world.stock(2)  # smaller bundles are a worse match than another 5
     world.want("home", 10)
     world.claim("v1", first, "home", tap())
     with pytest.raises(Refused) as no:

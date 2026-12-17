@@ -207,7 +207,8 @@ class Store:
         """Another bundle for someone who just missed one.
 
         Prefer the same thing for the same shelter, then anything else that shelter
-        needs, then any bundle that any shelter needs. Nearest pickup wins a tie.
+        needs, then any bundle that any shelter needs. Among those, prefer the same
+        number of items, then the nearest pickup.
         """
         points = {p["sk"]: p for p in self._list("POINT")}
         shelters = {s["sk"]: s for s in self._list("SHELTER")}
@@ -225,7 +226,8 @@ class Store:
                 same_shelter = need["shelter_id"] == shelter_id
                 same_kind = (other["item"], other["size"]) == (bundle["item"], bundle["size"])
                 km = distance_km(here, points[other["point_id"]])
-                rank = (not same_shelter, not same_kind, km, other["sk"], need["sk"])
+                size_gap = abs(other["quantity"] - bundle["quantity"])
+                rank = (not same_shelter, not same_kind, size_gap, km, other["sk"], need["sk"])
                 if best is None or rank < best[0]:
                     best = (rank, other, need)
         if not best:
