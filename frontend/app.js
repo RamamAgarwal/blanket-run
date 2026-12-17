@@ -85,7 +85,6 @@ async function refresh({ force = false } = {}) {
     if (mine !== newestRefresh) return;
     state.offline = true;
   }
-  drawAlerts();
   drawNav();
   // Redraw only when something changed, and never under a finger or an open list.
   const { now, ...rest } = state.board || {};
@@ -95,6 +94,7 @@ async function refresh({ force = false } = {}) {
     lastDrawn = picture;
     drawMain();
   }
+  drawAlerts();
 }
 
 let pointerDown = false;
@@ -111,8 +111,14 @@ function newRequestId() {
    The ID is only thrown away once the API has given a definite answer. */
 const unanswered = new Map();
 
+/* Once a tap is answered, the button under your finger may belong to something else.
+   After a claim it is the next bundle like it. A second tap this soon was meant for
+   the first one, so it is ignored. */
+const STRAY_TAP_MS = 600;
+let answeredAt = -Infinity;
+
 async function act(path, body) {
-  if (state.busy) return null;
+  if (state.busy || performance.now() - answeredAt < STRAY_TAP_MS) return null;
   const tap = path + JSON.stringify(body);
   if (!unanswered.has(tap)) unanswered.set(tap, newRequestId());
   state.busy = true;
@@ -138,6 +144,7 @@ async function act(path, body) {
     ? { kind: result.ok ? "yes" : "no", text: sentence(result.message), offer: result.next_best }
     : { kind: "no", text: "We could not reach the board, so we do not know if that worked. Tap again: it will not count twice." };
   await refresh({ force: true });
+  answeredAt = performance.now();
   return result;
 }
 
@@ -145,8 +152,8 @@ async function act(path, body) {
 
 function draw() {
   drawNav();
-  drawAlerts();
   drawMain();
+  drawAlerts();
 }
 
 function drawMain() {
@@ -164,6 +171,21 @@ const main = () => document.getElementById("main");
 const myRuns = () => state.board?.runs.filter((r) => r.volunteer_id === state.me.run) ?? [];
 const myFlagged = () => (state.me.run ? myRuns().filter((r) => r.flag) : []);
 
+/** Can any part of this be seen? Anything behind the messages at the top cannot.
+    Counting it that way also stops a message flickering when it moves the page. */
+function onScreen(node) {
+  const box = node?.getBoundingClientRect();
+  return Boolean(box) && box.bottom > document.getElementById("alerts").offsetHeight && box.top < innerHeight;
+}
+
+/** Bring a run's card into view, just below any message at the top. */
+function showRun(id) {
+  const card = document.getElementById("run-card-" + id);
+  if (!card) return;
+  card.style.scrollMarginTop = document.getElementById("alerts").offsetHeight + "px";
+  card.scrollIntoView({ block: "start" });
+}
+
 function drawNav() {
   document.getElementById("nav").replaceChildren(
     ...Object.entries(SCREENS).map(([id, name]) =>
@@ -175,7 +197,9 @@ function drawNav() {
 
 let alertsDrawn = "";
 function drawAlerts() {
-  const flagged = state.screen === "run" ? [] : myFlagged();
+  // On My run the card itself says this, so only repeat it when the card is out of sight.
+  const flagged = myFlagged().filter((r) =>
+    state.screen !== "run" || !onScreen(document.querySelector(`#run-card-${r.sk} .change`)));
   const picture = JSON.stringify([state.offline, state.notice, state.busy, flagged]);
   if (picture === alertsDrawn) return; // so screen readers do not hear it twice
   alertsDrawn = picture;
@@ -186,7 +210,10 @@ function drawAlerts() {
         h("div.notice.warn", h("p", `No connection. This is the board as it was at ${time(state.board.now)}.`)),
       flagged.length > 0 &&
         h("div.notice.warn", h("p", "A shelter changed its request while you were on the way."),
-          button("See your run", () => { location.hash = "run"; })),
+          button("See your run", () => {
+            if (state.screen !== "run") location.hash = "run";
+            else { drawMain(); showRun(flagged[0].sk); drawAlerts(); }
+          })),
       notice &&
         h(`div.notice.${notice.kind}`,
           h("p", notice.text, notice.offer &&
@@ -347,7 +374,10 @@ function needBar(n) {
 
 // ------------------------------------------------------------ screen: My run
 
-const claim = (bundle_id, shelter_id) => act("/runs", { volunteer_id: state.me.run, bundle_id, shelter_id });
+async function claim(bundle_id, shelter_id) {
+  const result = await act("/runs", { volunteer_id: state.me.run, bundle_id, shelter_id });
+  if (result?.ok) showRun(result.run_id);
+}
 
 function runScreen() {
   const me = byId(state.board.volunteers, state.me.run);
@@ -400,7 +430,7 @@ function runCard(r) {
   const boxId = "hand-" + r.sk;
   const handed = state.form[boxId] ?? r.quantity;
   const fine = whole(handed, 1, r.quantity);
-  return h("section.run",
+  return h("section.run", { id: "run-card-" + r.sk },
     h("div.split", h("h2", sentence(count(r.quantity, r.item, r.size))), tag(r.bundle_id)),
     h("ol.steps", { style: "list-style: none; margin: 0; padding: 0" },
       h("li.past", picked ? {} : { "aria-current": "step" }, "Claimed"),
@@ -559,6 +589,7 @@ function openScreen() {
   scrollTo(0, 0);
 }
 addEventListener("hashchange", openScreen);
+addEventListener("scroll", () => { if (state.board) drawAlerts(); }, { passive: true });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden && !state.busy) refresh(); }, REFRESH_MS);
 openScreen();

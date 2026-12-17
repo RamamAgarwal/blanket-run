@@ -99,12 +99,15 @@ label > * { color: var(--ink); font-size: 1rem; }
 .stepper button { width: 2.75rem; padding: 0; }
 
 /* ---- notices ---- */
-#alerts { display: grid; gap: .6rem; }
-#alerts > * { margin-top: 1rem; }
+/* They stay at the top of the screen, so a message is seen however far down you are.
+   The -1rem hides their top margin, so the page does not show through above them. */
+#alerts { display: grid; gap: .6rem; position: sticky; top: -1rem; z-index: 4; }
+#alerts > * { margin-top: 1rem; box-shadow: 0 4px 16px rgb(0 0 0 / .35); }
 .notice {
   display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; justify-content: space-between;
   padding: .8rem 1rem; background: var(--sheet); border: 1px solid var(--line); border-left: 8px solid var(--done);
 }
+.notice > p { flex: 1 1 12rem; }
 .notice.no { border-left-color: var(--act); }
 .notice.warn { border-left-color: var(--road); background: var(--warn); color: var(--warn-ink); }
 .notice.warn button:not(.main) { border-color: currentColor; }
