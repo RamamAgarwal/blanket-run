@@ -1,0 +1,10 @@
+# Settings for "sam local start-api", so it needs no extra options.
+# It runs the Lambda functions in Docker, next to DynamoDB Local, and serves the page.
+version = 1.0
+
+[default.local_start_api.parameters]
+template_file = "template.yaml"
+env_vars = "local/sam-env.json"
+docker_network = "blanket-run_default"
+static_dir = "frontend"
+warm_containers = "LAZY"

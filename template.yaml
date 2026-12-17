@@ -21,7 +21,7 @@ Parameters:
 Globals:
   Function:
     Runtime: python3.13
-    Architectures: [arm64]
+    Architectures: [x86_64]  # the same as most laptops, so SAM runs it at full speed
     CodeUri: backend/
     MemorySize: 512
     Timeout: 20
@@ -30,6 +30,8 @@ Globals:
         TABLE_NAME: !Ref Table
         CLAIM_MINUTES: !Ref ClaimMinutes
         DEMO_MODE: !Ref DemoMode
+        # Empty on AWS. local/sam-env.json fills it in to use DynamoDB Local.
+        DYNAMODB_ENDPOINT: ""
 
 Resources:
   Table:

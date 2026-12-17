@@ -103,8 +103,12 @@ if __name__ == "__main__":
     options = argparse.ArgumentParser(description="Run Blanket Run on this laptop.")
     options.add_argument("--port", type=int, default=8080)
     options.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to open it from a phone on the same Wi-Fi")
+    options.add_argument("--prepare-only", action="store_true", help="create the table and sample data, then stop")
     chosen = options.parse_args()
     prepare()
+    if chosen.prepare_only:
+        print("The table and sample data are ready.")
+        sys.exit()
     print(f"Blanket Run is at http://localhost:{chosen.port}  (Ctrl+C to stop)", flush=True)
     try:
         ThreadingHTTPServer((chosen.host, chosen.port), Web).serve_forever()

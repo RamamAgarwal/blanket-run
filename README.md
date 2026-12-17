@@ -43,6 +43,22 @@ $env:CLAIM_MINUTES = "1"
 
 Data is kept in memory. `docker compose down` clears it, and so does "Reset sample data" at the bottom of the page.
 
+## Run it through AWS SAM
+
+This runs the real Lambda functions from `template.yaml` in Docker, on your own machine. It needs [SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html), AWS's open-source tool, but no AWS account.
+
+After the first-time setup above:
+
+```powershell
+docker compose up -d
+.\.venv\Scripts\python local\server.py --prepare-only
+sam local start-api
+```
+
+Open http://localhost:3000/index.html. The first page takes about a minute, while SAM downloads the Lambda image. After that each action takes a second or two.
+
+The options are in [samconfig.toml](samconfig.toml). SAM runs one call to a function at a time, so use the tests below to see 50 claims arrive together.
+
 ## Run the tests
 
 ```powershell
@@ -94,9 +110,9 @@ The board shows this sum live. The two sides come from different records: donati
 | Amplify Hosting | Would serve the [frontend](frontend) folder |
 | AWS SAM | Describes the table, API and functions in [template.yaml](template.yaml) |
 
-On a laptop, [local/server.py](local/server.py) reads its routes and table from `template.yaml` and calls the same handler functions, with DynamoDB Local as the database.
+On a laptop, `sam local start-api` runs the same functions in Lambda's own container image, with DynamoDB Local as the database. [local/server.py](local/server.py) is a quicker way to run them without SAM: it reads its routes and table from `template.yaml` and calls the same handlers.
 
-**This has not been deployed.** The template passes `cfn-lint`, but it has not been built or run with SAM CLI yet. To deploy, with your own AWS account and SAM CLI installed:
+**This has not been deployed.** The template passes `sam validate --lint`, builds with `sam build`, and runs with `sam local start-api`. To deploy, with your own AWS account and SAM CLI installed:
 
 1. `sam build`, then `sam deploy --guided`. Set `DemoMode` to `true` if you want the sample data.
 2. Put the `ApiUrl` it prints into `frontend/config.js`.

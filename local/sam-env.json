@@ -1,0 +1,7 @@
+{
+  "Parameters": {
+    "TABLE_NAME": "blanket-run",
+    "DYNAMODB_ENDPOINT": "http://dynamodb:8000",
+    "DEMO_MODE": "true"
+  }
+}
