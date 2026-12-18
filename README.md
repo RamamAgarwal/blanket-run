@@ -9,7 +9,7 @@ Built for [Winter Hacks](https://www.wemakedevs.org/aws/winter) by WeMakeDevs wi
 | Screen | Who uses it | What they do |
 |---|---|---|
 | Board | Everyone | See stock, needs, who is carrying what, and the stock sum |
-| My run | Volunteer | Claim a bundle, pick it up, accept a reroute, deliver |
+| My run | Volunteer | Claim a bundle or part of one, pick it up, accept a change of plan, deliver, deal with leftovers |
 | Shelter | Shelter contact | Raise or lower what they need |
 | Collection point | Coordinator | Add donations, which are split into bundles of 5 |
 
@@ -66,7 +66,13 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-They run against a real DynamoDB Local, in a separate table. The nine tests from our plan are in [tests/test_plan.py](tests/test_plan.py), including 50 volunteers claiming one bundle at the same moment.
+There are 99 tests. They run against a real DynamoDB Local, in a separate table, and take about two minutes.
+
+- [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
+- [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
+- [tests/test_more.py](tests/test_more.py): imitated DynamoDB conflicts, bad input, the API routes, and twelve people acting at once while shelters keep changing their needs.
+
+After every step, the tests check the raw records against the rules: nothing lost, one run per bundle on the road, and each shelter's count adding up.
 
 ## How a claim works
 
@@ -80,19 +86,38 @@ The same transaction also writes a log entry and remembers the tap's request ID.
 
 If DynamoDB cancels it, nothing has changed. A cancelled claim does not always mean the bundle is gone: two people claiming different bundles for the same shelter can collide on the shelter's record. So the code never guesses. It reads the records again, then either tries again or gives the real reason, such as "Zoya claimed this bundle first", with the next best bundle.
 
-Other cases it handles:
-
-- **Double taps on a weak network.** Each tap has a request ID. A repeat gets the first answer back and changes nothing.
-- **Abandoned claims.** A claim not picked up within 45 minutes is released the next time anyone opens the board or needs that bundle.
+If a shelter needs fewer than a bundle holds, the volunteer claims only that many. The same transaction puts the rest back in stock as a new bundle with its own tag, so nothing waits for a shelter that happens to need exactly 5.
 
 ## When a shelter's needs change mid-route
 
 1. The shelter lowers its total. "Still needed" may go below zero, which means too much is on the way.
-2. The newest runs heading there are flagged until the excess is covered.
-3. The volunteer sees what changed, and the nearest other shelter that needs the whole bundle.
-4. Accepting moves the promise from one shelter to the other in one transaction.
-5. Every run has a version number, so a reroute and a delivery at the same moment cannot both go through.
-6. At delivery the volunteer enters how many were handed over. Leftovers return to stock as a new bundle.
+2. Runs heading there are flagged until the excess is covered. Volunteers who have not picked up yet are flagged first, then the newest.
+3. The flag is worked out from the records on every read and never stored, so it cannot be out of date. If the shelter raises its total again, the flag is gone.
+4. The volunteer sees what changed and where the spare items can go: a shelter that can take all of them if there is one (the nearest), otherwise the one that can take the most.
+5. Only the spare part moves. If a shelter now wants 7 and 10 are coming, 3 are sent elsewhere and it still gets 7. A load that is split becomes two runs, in one transaction.
+6. The page sends the amount the volunteer saw. If either shelter changed again before the tap, the move is refused and the screen shows the new suggestion.
+7. Every run has a version number, so a reroute and a delivery at the same moment cannot both go through.
+
+## Awkward moments
+
+| What happens | What the app does |
+|---|---|
+| Two volunteers tap Claim on one bundle at the same moment | One gets it. The other is told who has it and is offered the next best bundle. Tested with 50 at once. |
+| Two volunteers each want part of the same bundle | One gets their part. The other is offered what was left behind. |
+| The same tap arrives twice on a weak network | Each tap has a request ID. The repeat gets the first answer back and changes nothing. |
+| A volunteer taps Claim again on a bundle they already hold | Nothing changes, and the page shows their run. |
+| A claim is never picked up | After 45 minutes it is released the next time anyone opens the board or needs that bundle. |
+| A shelter lowers its need at the moment someone claims for it | Either the claim is refused because nothing is needed, or it goes through and is flagged at once. Never a silent extra. |
+| A shelter lowers its need while several loads are coming | Only as many loads as are spare are flagged, starting with volunteers who have not set off. |
+| No other shelter wants the spare items | The volunteer is told so, and can hand over what the shelter will take or bring the items back. |
+| Two redirected volunteers are offered the last place at another shelter | One gets it. The other is refused and sees a new suggestion. |
+| The second shelter lowers its need too | The run is flagged again and can be sent to a third. |
+| A shelter tries to lower its total below what has arrived | Refused, with the number already delivered. |
+| A shelter lowers its need at the moment of delivery | The delivery always counts. The shelter's change is refused if it is now below what arrived. |
+| A shelter takes fewer than the volunteer brought | The rest stays "on the road" as leftovers with that volunteer. They can go on to another shelter or back to the collection point. They are not shown as stock until they are really back. |
+| Someone acts on a screen that is out of date | Refused with "this run changed", and the screen refreshes. |
+| Another volunteer tries to act on your run | Refused. |
+| Real DynamoDB cancels a write because two transactions collided | Read again and retry for up to 8 seconds, then say the board is busy. Nothing is half-written. |
 
 ## The rule that proves it
 
@@ -126,7 +151,8 @@ There is no screen for adding shelters, collection points or volunteers, so a st
 
 - **No login.** People pick their name from a list, so anyone can act as anyone. A real drive would need sign-in first.
 - In demo mode, anyone with the address can reset the data.
-- A bundle is claimed whole. A shelter that needs 3 more cannot take a bundle of 5.
+- Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
+- When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.
 - Distances are straight lines, not roads.
 - DynamoDB Local does not raise the transaction conflicts that real DynamoDB does. Our retry test imitates them, so retrying has not been seen against real AWS.
 - The board reads every record each time. That is fine for one city's drive, but a much larger one would need paging.

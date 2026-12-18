@@ -217,10 +217,11 @@ function drawAlerts() {
       notice &&
         h(`div.notice.${notice.kind}`,
           h("p", notice.text, notice.offer &&
-            ` Next best: ${notice.offer.label} at ${notice.offer.point_name}, for ${notice.offer.shelter_name}.`),
+            ` Next best: ${notice.offer.label}${notice.offer.quantity < notice.offer.of ? ` out of a bundle of ${notice.offer.of}` : ""}` +
+            ` at ${notice.offer.point_name}, for ${notice.offer.shelter_name}.`),
           h("div.row",
             notice.offer && state.screen === "run" &&
-              button("Claim this one instead", () => claim(notice.offer.bundle_id, notice.offer.shelter_id), "main"),
+              button("Claim this one instead", () => claim(notice.offer.bundle_id, notice.offer.shelter_id, notice.offer.quantity), "main"),
             button("Close", () => { state.notice = null; drawAlerts(); }, "plain"))),
     ].filter(Boolean),
   );
@@ -314,8 +315,10 @@ function boardScreen() {
       h("section.panel", h("h2", "On the road"),
         h("div.place", runs.length
           ? h("ul.lines", runs.map((r) => h("li",
-              h("div.split", h("b", r.volunteer_name), h("span.quiet", r.status === "claimed" ? `must pick up by ${time(r.expires_at)}` : "picked up")),
-              h("span", `${sentence(count(r.quantity, r.item, r.size))} from ${point(r.point_id).name} to ${shelter(r.shelter_id).name}`),
+              h("div.split", h("b", r.volunteer_name), h("span.quiet", roadStatus(r))),
+              h("span", r.status === "returning"
+                ? `${sentence(count(r.quantity, r.item, r.size))} left over from ${shelter(r.from_shelter_id).name}, still with the volunteer`
+                : `${sentence(count(r.quantity, r.item, r.size))} from ${point(r.point_id).name} to ${shelter(r.shelter_id).name}`),
               r.flag && h("span.quiet", "The shelter needs less now. Waiting for the volunteer to choose."))))
           : h("p.quiet", "Nobody is carrying anything right now.")),
         h("h2", "Latest"),
@@ -323,6 +326,12 @@ function boardScreen() {
           ? h("ul.lines", events.slice(0, 8).map((e) => h("li", h("span", h("b", e.who), " ", e.text), h("span.quiet.number", time(e.at)))))
           : h("p.quiet", "Nothing has happened yet.")))),
   ];
+}
+
+function roadStatus(r) {
+  if (r.status === "claimed") return `must pick up by ${time(r.expires_at)}`;
+  if (r.status === "returning") return "left over";
+  return r.picked_up_at ? `picked up at ${time(r.picked_up_at)}` : "picked up";
 }
 
 function stockSum() {
@@ -374,9 +383,11 @@ function needBar(n) {
 
 // ------------------------------------------------------------ screen: My run
 
-async function claim(bundle_id, shelter_id) {
-  const result = await act("/runs", { volunteer_id: state.me.run, bundle_id, shelter_id });
-  if (result?.ok) showRun(result.run_id);
+/* The page always says how many it means to take. If the bundle or the need changed
+   since the screen was drawn, the API refuses and does not guess. */
+async function claim(bundle_id, shelter_id, quantity) {
+  const result = await act("/runs", { volunteer_id: state.me.run, bundle_id, shelter_id, quantity });
+  if (result?.ok || result?.error === "ALREADY_YOURS") showRun(result.run_id);
 }
 
 function runScreen() {
@@ -402,34 +413,48 @@ function claimList(p, me) {
     h("ul.lines", groups.map((group) => {
       const b = group[0];
       const id = ["to", p.sk, b.item, b.size, b.quantity].join("-");
-      const asking = state.board.needs.filter((n) => n.item === b.item && n.size === b.size && n.still_needed > 0);
-      const places = asking.filter((n) => n.still_needed >= b.quantity)
-        .map((n) => ({ ...n, place: shelter(n.shelter_id), km: km(p, shelter(n.shelter_id)) }))
-        .sort((x, y) => x.km - y.km);
+      // Shelters that can take the whole bundle come first, then the nearest. A shelter
+      // that needs fewer gets only that many, and the rest of the bundle stays in stock.
+      const places = state.board.needs.filter((n) => n.item === b.item && n.size === b.size && n.still_needed > 0)
+        .map((n) => ({ ...n, place: shelter(n.shelter_id), km: km(p, shelter(n.shelter_id)), take: Math.min(b.quantity, n.still_needed) }))
+        .sort((x, y) => y.take - x.take || x.km - y.km);
       const chosen = places.find((n) => n.shelter_id === state.form[id]) || places[0];
+      const part = chosen && chosen.take < b.quantity;
       return h("li", h("div.pick",
         h("div", h("b", sentence(count(b.quantity, b.item, b.size))),
           h("div.row", tag(b.sk), group.length > 1 && h("span.quiet", `${group.length - 1} more like this`)),
-          chosen && h("p.quiet", `${chosen.place.name} needs ${chosen.still_needed} more.`)),
+          chosen && h("p.quiet", `${chosen.place.name} needs ${chosen.still_needed} more.` +
+            (part ? ` Take ${chosen.take} and leave the other ${b.quantity - chosen.take} here.` : ""))),
         chosen
-          ? chooser(id, "Take it to", places.map((n) => [n.shelter_id, `${n.place.name}, ${n.km.toFixed(1)} km`]),
+          ? chooser(id, "Take it to", places.map((n) => [n.shelter_id,
+              `${n.place.name}, ${n.km.toFixed(1)} km` + (n.take < b.quantity ? `, needs only ${n.take}` : "")]),
               chosen.shelter_id, (v) => { state.form[id] = v; drawMain(); })
-          : h("p.quiet", asking.length ? `Shelters need fewer than ${b.quantity} of these.` : "No shelter needs these right now."),
-        chosen && button("Claim", () => claim(b.sk, chosen.shelter_id), "main", {
+          : h("p.quiet", "No shelter needs these right now."),
+        chosen && button(part ? `Claim ${chosen.take} of ${b.quantity}` : "Claim", () => claim(b.sk, chosen.shelter_id, chosen.take), "main", {
           disabled: state.busy || !me, id: "claim-" + id,
-          "aria-label": `Claim ${count(b.quantity, b.item, b.size)} at ${p.name}`,
+          "aria-label": `Claim ${count(chosen.take, b.item, b.size)} at ${p.name}`,
         })));
     })));
 }
 
+const sendFor = (r) => (what, extra = {}) =>
+  act(`/runs/${r.sk}/${what}`, { volunteer_id: r.volunteer_id, version: r.version, ...extra });
+
 function runCard(r) {
+  if (r.status === "returning") return leftoverCard(r);
   const from = point(r.point_id), to = shelter(r.shelter_id);
   const picked = r.status === "picked_up";
   const minutes = Math.max(0, Math.ceil((r.expires_at - state.board.now) / 60));
-  const send = (what, extra = {}) => act(`/runs/${r.sk}/${what}`, { volunteer_id: r.volunteer_id, version: r.version, ...extra });
+  const send = sendFor(r);
   const boxId = "hand-" + r.sk;
-  const handed = state.form[boxId] ?? r.quantity;
+  // If the shelter now wants only some of this load, start the box at that number.
+  const wanted = r.flag && r.flag.too_many < r.quantity ? r.quantity - r.flag.too_many : r.quantity;
+  const handed = state.form[boxId] ?? wanted;
   const fine = whole(handed, 1, r.quantity);
+  const deliver = async () => {
+    const result = await send("deliver", { quantity: Number(handed) });
+    if (result?.left_over_run_id) showRun(result.left_over_run_id);
+  };
   return h("section.run", { id: "run-card-" + r.sk },
     h("div.split", h("h2", sentence(count(r.quantity, r.item, r.size))), tag(r.bundle_id)),
     h("ol.steps", { style: "list-style: none; margin: 0; padding: 0" },
@@ -443,32 +468,69 @@ function runCard(r) {
     picked
       ? h("div.panel",
           h("div.row",
-            numberBox(boxId, "How many did you hand over?", r.quantity, { min: 1, max: r.quantity }),
-            button("Mark delivered", () => send("deliver", { quantity: Number(handed) }), "main", { disabled: state.busy || !fine, id: "deliver-" + r.sk })),
+            numberBox(boxId, "How many did you hand over?", wanted, { min: 1, max: r.quantity }),
+            button("Mark delivered", deliver, "main", { disabled: state.busy || !fine, id: "deliver-" + r.sk })),
           !fine ? h("p.quiet", `Enter a number from 1 to ${r.quantity}.`)
-            : Number(handed) < r.quantity && h("p.quiet", `The other ${r.quantity - handed} go back into stock at ${from.name}. Please take them there.`),
-          h("div", button(`I brought it all back to ${from.name}`, () => send("cancel"), "plain")))
+            : Number(handed) < r.quantity && h("p.quiet", `You will still have the other ${r.quantity - handed}. Next you can take ${r.quantity - handed === 1 ? "it" : "them"} to another shelter, or back to ${from.name}.`),
+          h("div", button(`I brought it all back to ${from.name}`, () => send("cancel"), "plain", { id: "back-" + r.sk })))
       : h("div.panel",
           h("p", `Pick it up by ${time(r.expires_at)}, ${minutes} ${minutes === 1 ? "minute" : "minutes"} from now.`),
+          r.left_tag && h("p", `Take ${r.quantity} out of the bundle tagged ${r.bundle_id}. Leave the other ${r.left_quantity} there and write ${r.left_tag} on them.`),
           h("div.row",
             button("I have picked it up", () => send("pickup"), "main", { id: "pickup-" + r.sk }),
-            button("Give up this claim", () => send("cancel"), "plain"))));
+            button("Give up this claim", () => send("cancel"), "plain", { id: "giveup-" + r.sk }))));
+}
+
+/** What is left after a delivery. It is still with the volunteer, so it is not in stock. */
+function leftoverCard(r) {
+  const from = point(r.point_id), last = shelter(r.from_shelter_id);
+  const send = sendFor(r);
+  const { offer } = r;
+  const them = r.quantity === 1 ? "it" : "them";
+  const onward = async () => {
+    const result = await send("reroute", { shelter_id: offer.shelter_id, quantity: offer.quantity });
+    if (result?.ok) showRun(result.moved_run_id);
+  };
+  return h("section.run", { id: "run-card-" + r.sk },
+    h("div.split", h("h2", `${sentence(count(r.quantity, r.item, r.size))} left over`), tag(r.bundle_id)),
+    h("p", `${last.name} did not take ${r.quantity === 1 ? "this" : "these"}, so you still have ${them}. ` +
+      `${r.quantity === 1 ? "It counts" : "They count"} as on the road until you hand ${them} in.`),
+    h("div.panel",
+      offer
+        ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km from ${last.name}.`),
+           h("div.row", button(offer.quantity < r.quantity ? `Take ${offer.quantity} to ${offer.shelter_name}` : `Take ${them} to ${offer.shelter_name}`,
+             onward, "main", { id: "onward-" + r.sk }))]
+        : h("p.quiet", `No other shelter needs ${kind(r.item, r.size)} right now.`),
+      h("p.quiet", `${offer ? "Or take" : "Take"} ${them} back to ${from.name} and write ${r.bundle_id} on the label.`),
+      h("div", button(`I brought ${them} back to ${from.name}`, () => send("cancel"), offer ? "plain" : "main", { id: "return-" + r.sk }))));
 }
 
 function changeOfPlan(r, to, send) {
   const need = byId(state.board.needs, r.need);
   const { offer, too_many } = r.flag;
   const what = kind(r.item, r.size);
+  const keep = r.quantity - too_many; // how many the first shelter still wants from this load
+  const nowhere = too_many - (offer ? offer.quantity : 0); // spare, and nobody else needs them yet
+  const move = async () => {
+    const result = await send("reroute", { shelter_id: offer.shelter_id, quantity: offer.quantity });
+    if (result?.ok) showRun(result.moved_run_id);
+  };
   return h("div.change", { role: "alert" },
     h("h3", "Change of plan"),
-    h("p", `${to.name} now wants ${need.needed} ${what}` +
+    h("p", `${to.name} now wants ${count(need.needed, r.item, r.size)}` +
       (need.previous_needed > need.needed ? ` instead of ${need.previous_needed}` : "") +
-      `. ${too_many === r.quantity ? "Your bundle is" : `${too_many} of your ${r.quantity} are`} no longer needed there.`),
+      `. ${too_many === r.quantity ? "Your bundle is" : `${too_many} of your ${r.quantity} ${too_many === 1 ? "is" : "are"}`} no longer needed there.`),
     offer
       ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km from ${to.name}.`),
-         h("div.row", button(`Go to ${offer.shelter_name} instead`, () => send("reroute", { shelter_id: offer.shelter_id }), "main", { id: "reroute-" + r.sk }))]
-      : h("p", `No other shelter needs a full bundle of ${what} right now. ` +
-          (r.status === "picked_up" ? "Deliver what they will take, or bring it back." : "You can give up this claim.")));
+         offer.quantity < r.quantity && h("p", `Take ${offer.quantity} there.` +
+           (keep ? ` The other ${keep} still ${keep === 1 ? "goes" : "go"} to ${to.name}.` : "") +
+           (nowhere > 0 ? ` Nobody needs the last ${nowhere} yet.` : "")),
+         h("div.row", button(offer.quantity < r.quantity ? `Take ${offer.quantity} to ${offer.shelter_name}` : `Go to ${offer.shelter_name} instead`,
+           move, "main", { id: "reroute-" + r.sk }))]
+      : h("p", `No other shelter needs ${what} right now. ` +
+          (keep ? `${to.name} still wants ${keep} of them. ` : "") +
+          (r.status === "picked_up" ? "Hand over what they will take, and bring the rest back."
+            : keep ? `You can still go: hand over ${keep} and bring the rest back.` : "You can give up this claim.")));
 }
 
 // ----------------------------------------------------------- screen: Shelter
@@ -554,6 +616,7 @@ function pointScreen() {
 
   const here = ready().filter((b) => b.point_id === p.sk);
   const waiting = runs.filter((r) => r.point_id === p.sk && r.status === "claimed");
+  const comingBack = runs.filter((r) => r.point_id === p.sk && r.status === "returning");
   return [
     heading,
     h("section.panel", h("h2", "Add a donation"),
@@ -567,8 +630,12 @@ function pointScreen() {
       h("section.panel", h("h2", "Hand over to"),
         h("div.place", waiting.length
           ? h("ul.lines", waiting.map((r) => h("li", h("div.split", h("b", r.volunteer_name), tag(r.bundle_id)),
-              h("span", `${sentence(count(r.quantity, r.item, r.size))}, coming before ${time(r.expires_at)}`))))
-          : h("p.quiet", "No volunteer is on the way to you right now."))),
+              h("span", `${sentence(count(r.quantity, r.item, r.size))}, coming before ${time(r.expires_at)}`),
+              r.left_tag && h("span.quiet", `Only ${r.quantity} out of this bundle. Write ${r.left_tag} on the other ${r.left_quantity} and keep them.`))))
+          : h("p.quiet", "No volunteer is on the way to you right now.")),
+        comingBack.length > 0 && [h("h2", "May come back"),
+          h("div.place", h("ul.lines", comingBack.map((r) => h("li", h("div.split", h("b", r.volunteer_name), tag(r.bundle_id)),
+            h("span", `${sentence(count(r.quantity, r.item, r.size))} left over from a delivery`)))))]),
       h("section.panel", h("h2", "In stock here"),
         h("div.place", here.length
           ? h("ul.lines", alike(here).map((g) => h("li", h("div.split", h("span", sentence(kind(g[0].item, g[0].size))),
