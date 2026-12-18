@@ -43,6 +43,8 @@ RETRYABLE = {
 RETRY_FOR_SECONDS = 8
 REQUEST_MEMORY_SECONDS = 24 * 60 * 60
 ON_THE_ROAD = ("claimed", "picked_up")
+# A run is "returning" while a volunteer still holds leftovers from a delivery.
+CARRYING = ON_THE_ROAD + ("returning",)
 TAG_LETTERS = "ACDEFHJKLMNPQRTUVWXY3479"  # no look-alikes such as O/0 or I/1
 
 
@@ -68,17 +70,19 @@ def distance_km(a, b):
 def flagged_runs(needs, runs):
     """Work out which runs are no longer wanted, as {run_id: how many too many}.
 
-    When "still needed" is below zero, too much is on the way. The newest runs
-    are flagged first, until the excess is covered. This is worked out from the
-    records each time and not stored, so a flag can never be out of date.
+    When "still needed" is below zero, too much is on the way. Runs that have not
+    been picked up are flagged first, then the newest, until the excess is covered:
+    someone who has not set off is easier to redirect than someone already riding.
+    This is worked out from the records each time and not stored, so a flag can
+    never be out of date.
     """
     flags = {}
     for need in needs:
         excess = -need["still_needed"]
         if excess <= 0:
             continue
-        heading_there = [r for r in runs if r["status"] in ON_THE_ROAD and r["need"] == need["sk"]]
-        heading_there.sort(key=lambda r: (r["promised_at"], r["sk"]), reverse=True)
+        heading_there = [r for r in runs if r["status"] in ON_THE_ROAD and r.get("need") == need["sk"]]
+        heading_there.sort(key=lambda r: (r["status"] == "claimed", r["promised_at"], r["sk"]), reverse=True)
         for run in heading_there:
             if excess <= 0:
                 break
@@ -162,13 +166,13 @@ class Store:
         points, shelters = self._list("POINT"), self._list("SHELTER")
         needs, runs = self._list("NEED"), self._list("RUN")
         flags = flagged_runs(needs, runs)
-        active = [r for r in runs if r["status"] in ON_THE_ROAD]
+        active = [r for r in runs if r["status"] in CARRYING]
         for run in active:
-            if run["sk"] in flags:
-                run["flag"] = {
-                    "too_many": flags[run["sk"]],
-                    "offer": self._nearest_shelter_needing(run, needs, shelters),
-                }
+            if run["status"] == "returning":
+                run["offer"] = self._offer(run, run["quantity"], needs, shelters)
+            elif run["sk"] in flags:
+                spare = flags[run["sk"]]
+                run["flag"] = {"too_many": spare, "offer": self._offer(run, spare, needs, shelters)}
         return {
             "now": self.clock(),
             "claim_minutes": self.claim_minutes,
@@ -185,30 +189,37 @@ class Store:
         }
 
     @staticmethod
-    def _nearest_shelter_needing(run, needs, shelters):
+    def _offer(run, spare, needs, shelters):
+        """Where else could `spare` items from this run go?
+
+        Best is a shelter that can take all of them, and the nearest of those. If none
+        can, the shelter that takes the most. Whatever is not moved stays as it was.
+        """
         places = {s["sk"]: s for s in shelters}
-        here = places[run["shelter_id"]]
+        last = run.get("shelter_id") or run.get("from_shelter_id")
         options = [
             {
                 "shelter_id": n["shelter_id"],
                 "shelter_name": places[n["shelter_id"]]["name"],
                 "area": places[n["shelter_id"]]["area"],
                 "still_needed": n["still_needed"],
-                "km": distance_km(here, places[n["shelter_id"]]),
+                "quantity": min(spare, n["still_needed"]),
+                "km": distance_km(places[last], places[n["shelter_id"]]),
             }
             for n in needs
-            if n["shelter_id"] != run["shelter_id"]
+            if n["shelter_id"] != last
             and (n["item"], n["size"]) == (run["item"], run["size"])
-            and n["still_needed"] >= run["quantity"]
+            and n["still_needed"] >= 1
         ]
-        return min(options, key=lambda o: o["km"], default=None)
+        return min(options, key=lambda o: (-o["quantity"], o["km"], o["shelter_id"]), default=None)
 
-    def _next_best(self, bundle, shelter_id):
-        """Another bundle for someone who just missed one.
+    def _next_best(self, bundle, shelter_id, wanted):
+        """Another bundle for someone who could not have the one they asked for.
 
         Prefer the same thing for the same shelter, then anything else that shelter
-        needs, then any bundle that any shelter needs. Among those, prefer the same
-        number of items, then the nearest pickup.
+        needs, then any bundle that any shelter needs. Among those, prefer the number
+        of items they wanted, then the nearest pickup. If a shelter needs fewer than a
+        bundle holds, the offer is for part of the bundle.
         """
         points = {p["sk"]: p for p in self._list("POINT")}
         shelters = {s["sk"]: s for s in self._list("SHELTER")}
@@ -216,26 +227,28 @@ class Store:
         needs = self._list("NEED")
         best = None
         for other in self._list("BUNDLE"):
-            if other["status"] != "available" or other["sk"] == bundle["sk"]:
+            if other["status"] != "available":
                 continue
             for need in needs:
                 if (need["item"], need["size"]) != (other["item"], other["size"]):
                     continue
-                if need["still_needed"] < other["quantity"]:
+                taking = min(other["quantity"], need["still_needed"])
+                if taking < 1:
                     continue
                 same_shelter = need["shelter_id"] == shelter_id
                 same_kind = (other["item"], other["size"]) == (bundle["item"], bundle["size"])
                 km = distance_km(here, points[other["point_id"]])
-                size_gap = abs(other["quantity"] - bundle["quantity"])
-                rank = (not same_shelter, not same_kind, size_gap, km, other["sk"], need["sk"])
+                rank = (not same_shelter, not same_kind, abs(taking - wanted), km, other["sk"], need["sk"])
                 if best is None or rank < best[0]:
-                    best = (rank, other, need)
+                    best = (rank, other, need, taking)
         if not best:
             return None
-        _, other, need = best
+        _, other, need, taking = best
         return {
             "bundle_id": other["sk"],
-            "label": describe(other["quantity"], other["item"], other["size"]),
+            "quantity": taking,
+            "of": other["quantity"],
+            "label": describe(taking, other["item"], other["size"]),
             "point_name": points[other["point_id"]]["name"],
             "shelter_id": need["shelter_id"],
             "shelter_name": shelters[need["shelter_id"]]["name"],
@@ -348,64 +361,78 @@ class Store:
 
     # ----------------------------------------------------------------- claims
 
-    def claim(self, volunteer_id, bundle_id, shelter_id, request_id):
-        """Reserve a bundle for one volunteer and one shelter.
+    def claim(self, volunteer_id, bundle_id, shelter_id, request_id, quantity=None):
+        """Reserve a bundle, or part of one, for one volunteer and one shelter.
 
         Three things happen together or not at all: the bundle becomes claimed, the
-        shelter's "still needed" count goes down, and the run is created.
+        shelter's "still needed" count goes down, and the run is created. When the
+        shelter needs fewer than the bundle holds, the volunteer takes only that many
+        and the rest becomes a new bundle that stays in stock, in the same step.
         """
         volunteer = self._must_get("VOLUNTEER", volunteer_id, "volunteer")
         shelter = self._must_get("SHELTER", shelter_id, "shelter")
+        if quantity is not None and (not _is_whole(quantity) or quantity < 1):
+            raise Refused("BAD_REQUEST", "Say how many to take as a whole number, 1 or more.", 400)
 
         def attempt():
             bundle = self._must_get("BUNDLE", bundle_id, "bundle")
-            label = describe(bundle["quantity"], bundle["item"], bundle["size"])
+            taking = bundle["quantity"] if quantity is None else quantity
             if bundle["status"] in ON_THE_ROAD:
                 holder = self._get("RUN", bundle["run_id"])
                 if self._has_expired(holder):
                     self._release(holder)
                     return None
+                if holder["volunteer_id"] == volunteer_id:
+                    raise Refused("ALREADY_YOURS", "You already have this bundle.", run_id=holder["sk"])
                 raise Refused(
                     "ALREADY_CLAIMED",
                     f"{holder['volunteer_name']} claimed this bundle first.",
                     claimed_by=holder["volunteer_name"],
-                    next_best=self._next_best(bundle, shelter_id),
+                    next_best=self._next_best(bundle, shelter_id, taking),
                 )
             if bundle["status"] == "delivered":
                 raise Refused(
                     "ALREADY_DELIVERED",
                     "This bundle has already been delivered.",
-                    next_best=self._next_best(bundle, shelter_id),
+                    next_best=self._next_best(bundle, shelter_id, taking),
+                )
+            if taking > bundle["quantity"]:
+                raise Refused(
+                    "BUNDLE_CHANGED",
+                    f"This bundle now holds {bundle['quantity']}, not {taking}.",
+                    next_best=self._next_best(bundle, shelter_id, taking),
                 )
             key = need_key(shelter_id, bundle["item"], bundle["size"])
             need = self._get("NEED", key)
             still_needed = max(0, need["still_needed"]) if need else 0
-            if still_needed < bundle["quantity"]:
+            if still_needed < taking:
                 if self._release_expired(key):
                     return None
+                asked = "this bundle has" if taking == bundle["quantity"] else "you asked for"
                 raise Refused(
                     "NOT_NEEDED",
-                    f"{shelter['name']} needs only {still_needed} more of these, "
-                    f"and this bundle has {bundle['quantity']}.",
+                    f"{shelter['name']} needs only {still_needed} more of these, and {asked} {taking}.",
                     still_needed=still_needed,
-                    next_best=self._next_best(bundle, shelter_id),
+                    next_best=self._next_best(bundle, shelter_id, taking),
                 )
 
             now = self.clock()
             point = self._get("POINT", bundle["point_id"])
             run_id = "run-" + uuid.uuid4().hex[:12]
+            label = describe(taking, bundle["item"], bundle["size"])
+            staying = bundle["quantity"] - taking
             writes = [
                 self._update(
                     "BUNDLE", bundle_id,
-                    "SET #status = :claimed, #run_id = :run",
-                    "#status = :available",
-                    claimed="claimed", available="available", run=run_id,
+                    "SET #status = :claimed, #run_id = :run, #quantity = :taking",
+                    "#status = :available AND #quantity = :had",
+                    claimed="claimed", available="available", run=run_id, taking=taking, had=bundle["quantity"],
                 ),
                 self._update(
                     "NEED", key,
                     "SET #still_needed = #still_needed - :quantity",
                     "#still_needed >= :quantity",
-                    quantity=bundle["quantity"],
+                    quantity=taking,
                 ),
                 self._put(
                     {
@@ -419,21 +446,30 @@ class Store:
                         "need": key,
                         "item": bundle["item"],
                         "size": bundle["size"],
-                        "quantity": bundle["quantity"],
+                        "quantity": taking,
                         "status": "claimed",
                         "version": 1,
                         "promised_at": int(now * 1000),
                         "expires_at": int(now) + self.claim_minutes * 60,
                     }
                 ),
-                self._event(
-                    "claimed", volunteer["name"],
-                    f"claimed {label} at {point['name']} for {shelter['name']}",
-                ),
             ]
-            return writes, {"run_id": run_id, "message": f"{label} reserved for you."}
+            result = {"run_id": run_id, "message": f"{label} reserved for you."}
+            text = f"claimed {label} at {point['name']} for {shelter['name']}"
+            if staying:
+                rest = self._new_bundle(bundle["point_id"], bundle["item"], bundle["size"], staying)
+                writes[2]["Put"]["Item"].update(left_tag=_to_dynamo(rest["sk"]), left_quantity=_to_dynamo(staying))
+                writes.append(self._put(rest))
+                result["left_behind"] = {"bundle_id": rest["sk"], "quantity": staying}
+                result["message"] = (
+                    f"{label} reserved for you. Take {'it' if taking == 1 else 'them'} out of bundle "
+                    f"{bundle_id} and leave the other {staying} there, labelled {rest['sk']}."
+                )
+                text += f", leaving {staying} in stock"
+            writes.append(self._event("claimed", volunteer["name"], text))
+            return writes, result
 
-        details = {"volunteer": volunteer_id, "bundle": bundle_id, "shelter": shelter_id}
+        details = {"volunteer": volunteer_id, "bundle": bundle_id, "shelter": shelter_id, "quantity": quantity}
         return self._change("claim", request_id, details, attempt)
 
     def _has_expired(self, run):
@@ -457,7 +493,9 @@ class Store:
         self._write(self._back_to_stock(run, "expired") + [self._event("expired", run["volunteer_name"], text)])
 
     def _back_to_stock(self, run, outcome):
-        return [
+        """The writes that end a run and put its bundle back in stock."""
+        held_as = "picked_up" if run["status"] == "returning" else run["status"]
+        writes = [
             self._update(
                 "RUN", run["sk"],
                 "SET #status = :outcome, #version = #version + :one",
@@ -468,15 +506,19 @@ class Store:
                 "BUNDLE", run["bundle_id"],
                 "SET #status = :available REMOVE #run_id",
                 "#run_id = :run AND #status = :status",
-                available="available", run=run["sk"], status=run["status"],
-            ),
-            self._update(
-                "NEED", run["need"],
-                "SET #still_needed = #still_needed + :quantity",
-                "attribute_exists(#still_needed)",
-                quantity=run["quantity"],
+                available="available", run=run["sk"], status=held_as,
             ),
         ]
+        if run.get("need"):  # leftovers on their way back were not promised to any shelter
+            writes.append(
+                self._update(
+                    "NEED", run["need"],
+                    "SET #still_needed = #still_needed + :quantity",
+                    "attribute_exists(#still_needed)",
+                    quantity=run["quantity"],
+                )
+            )
+        return writes
 
     # ------------------------------------------------------------------- runs
 
@@ -508,7 +550,8 @@ class Store:
             writes = [
                 self._update(
                     "RUN", run_id,
-                    "SET #status = :picked_up, #version = #version + :one REMOVE #expires_at",
+                    "SET #status = :picked_up, #version = #version + :one, #picked_up_at = :now "
+                    "REMOVE #expires_at, #left_tag, #left_quantity",
                     "#version = :version AND #status = :claimed AND #expires_at > :now",
                     picked_up="picked_up", claimed="claimed", one=1,
                     version=run["version"], now=int(self.clock()),
@@ -527,22 +570,32 @@ class Store:
         return self._change("pick_up", request_id, details, attempt)
 
     def cancel(self, run_id, volunteer_id, version, request_id):
-        """Give a bundle back, before or after picking it up."""
+        """Give a bundle back: before pickup, after pickup, or as leftovers from a delivery."""
 
         def attempt():
-            run = self._my_run(run_id, volunteer_id, version, ON_THE_ROAD)
+            run = self._my_run(run_id, volunteer_id, version, CARRYING)
             point = self._get("POINT", run["point_id"])
             label = describe(run["quantity"], run["item"], run["size"])
-            did = "brought back" if run["status"] == "picked_up" else "gave up the claim on"
-            writes = self._back_to_stock(run, "cancelled")
-            writes.append(self._event("cancelled", run["volunteer_name"], f"{did} {label} at {point['name']}"))
+            if run["status"] == "claimed":
+                outcome, text = "cancelled", f"gave up the claim on {label} at {point['name']}"
+            elif run["status"] == "picked_up":
+                outcome, text = "cancelled", f"brought {label} back to {point['name']}"
+            else:
+                outcome, text = "returned", f"brought {label} left over back to {point['name']}"
+            writes = self._back_to_stock(run, outcome)
+            writes.append(self._event(outcome, run["volunteer_name"], text))
             return writes, {"run_id": run_id, "message": f"{label} back in stock at {point['name']}."}
 
         details = {"run": run_id, "volunteer": volunteer_id, "version": version}
         return self._change("cancel", request_id, details, attempt)
 
     def deliver(self, run_id, volunteer_id, version, quantity, request_id):
-        """Hand over some or all of a bundle. Leftovers become a new bundle in stock."""
+        """Hand over some or all of a bundle.
+
+        Leftovers are still on the volunteer's vehicle, so they do not go back into
+        stock yet. They become a run of their own, "returning", until the volunteer
+        brings them back or takes them on to another shelter.
+        """
 
         def attempt():
             run = self._my_run(run_id, volunteer_id, version, ("picked_up",))
@@ -553,7 +606,6 @@ class Store:
                     400,
                 )
             left = run["quantity"] - quantity
-            point = self._get("POINT", run["point_id"])
             shelter = self._get("SHELTER", run["shelter_id"])
             label = describe(quantity, run["item"], run["size"])
             text = f"delivered {label} to {shelter['name']}"
@@ -580,65 +632,168 @@ class Store:
                     quantity=quantity, left=left,
                 ),
             ]
+            result = {"run_id": run_id, "left_over": left, "message": message}
             if left:
-                writes.append(self._put(self._new_bundle(run["point_id"], run["item"], run["size"], left)))
-                text += f" and is taking {left} left over back to {point['name']}"
-                message += f" Please take the {left} left over back to {point['name']}."
+                back = "run-" + uuid.uuid4().hex[:12]
+                rest = self._new_bundle(run["point_id"], run["item"], run["size"], left)
+                rest.update(status="picked_up", run_id=back)
+                writes += [
+                    self._put(rest),
+                    self._put(
+                        {
+                            "pk": "RUN",
+                            "sk": back,
+                            "volunteer_id": run["volunteer_id"],
+                            "volunteer_name": run["volunteer_name"],
+                            "bundle_id": rest["sk"],
+                            "point_id": run["point_id"],
+                            "from_shelter_id": run["shelter_id"],
+                            "item": run["item"],
+                            "size": run["size"],
+                            "quantity": left,
+                            "status": "returning",
+                            "version": 1,
+                            "promised_at": int(self.clock() * 1000),
+                        }
+                    ),
+                ]
+                text += f" and still has {left} left over"
+                result["left_over_run_id"] = back
+                result["message"] = message + f" You still have {left} left over."
             writes.append(self._event("delivered", run["volunteer_name"], text))
-            return writes, {"run_id": run_id, "left_over": left, "message": message}
+            return writes, result
 
         details = {"run": run_id, "volunteer": volunteer_id, "version": version, "quantity": quantity}
         return self._change("deliver", request_id, details, attempt)
 
-    def reroute(self, run_id, volunteer_id, version, shelter_id, request_id):
-        """Move a flagged run's promise from one shelter to another."""
+    def reroute(self, run_id, volunteer_id, version, shelter_id, request_id, quantity=None):
+        """Send the part of a load that is no longer wanted to another shelter.
+
+        Only the spare part moves. What the first shelter still wants stays on its way
+        there, and if that splits the load, the part that moves becomes a run of its
+        own. Leftovers from a delivery are sent on in the same way.
+        """
         to = self._must_get("SHELTER", shelter_id, "shelter")
+        if quantity is not None and (not _is_whole(quantity) or quantity < 1):
+            raise Refused("BAD_REQUEST", "Say how many to move as a whole number, 1 or more.", 400)
 
         def attempt():
-            run = self._my_run(run_id, volunteer_id, version, ON_THE_ROAD)
+            run = self._my_run(run_id, volunteer_id, version, CARRYING)
             needs = self._list("NEED")
-            if run["shelter_id"] == shelter_id or run_id not in flagged_runs(needs, self._list("RUN")):
+            leftovers = run["status"] == "returning"
+            spare = run["quantity"] if leftovers else flagged_runs(needs, self._list("RUN")).get(run_id, 0)
+            if run.get("shelter_id") == shelter_id or not spare:
                 raise Refused(
                     "REROUTE_NOT_NEEDED",
                     "The shelter you were heading to needs your bundle after all. Carry on as planned.",
                 )
             key = need_key(shelter_id, run["item"], run["size"])
             target = next((n for n in needs if n["sk"] == key), None)
-            if not target or target["still_needed"] < run["quantity"]:
+            room = max(0, target["still_needed"]) if target else 0
+            moving = min(spare, room) if quantity is None else quantity
+            if moving < 1 or moving > room:
                 if self._release_expired(key):
                     return None
                 raise Refused("NOT_NEEDED", f"{to['name']} no longer needs this many. Check the new suggestion.")
-            old = self._get("SHELTER", run["shelter_id"])
-            label = describe(run["quantity"], run["item"], run["size"])
-            writes = [
-                self._update(
-                    "RUN", run_id,
-                    "SET #shelter_id = :shelter, #need = :need, #promised_at = :now, #version = #version + :one",
-                    "#version = :version AND #status = :status",
-                    shelter=shelter_id, need=key, now=int(self.clock() * 1000), one=1,
-                    version=run["version"], status=run["status"],
-                ),
-                # Only while there is still too much heading to the old shelter.
-                self._update(
-                    "NEED", run["need"],
-                    "SET #still_needed = #still_needed + :quantity",
-                    "#still_needed < :zero",
-                    quantity=run["quantity"], zero=0,
-                ),
+            if moving > spare:
+                raise Refused("OFFER_CHANGED", f"Only {spare} are spare now. Check the new suggestion.")
+
+            now = int(self.clock() * 1000)
+            label = describe(moving, run["item"], run["size"])
+            staying = run["quantity"] - moving
+            held_as = "picked_up" if leftovers else run["status"]
+            writes = []
+            if staying:
+                # Split the load: this run keeps what stays, and a new run carries the rest.
+                moved_id = "run-" + uuid.uuid4().hex[:12]
+                part = self._new_bundle(run["point_id"], run["item"], run["size"], moving)
+                part.update(status=held_as, run_id=moved_id)
+                moved = {
+                    "pk": "RUN",
+                    "sk": moved_id,
+                    "volunteer_id": run["volunteer_id"],
+                    "volunteer_name": run["volunteer_name"],
+                    "bundle_id": part["sk"],
+                    "point_id": run["point_id"],
+                    "shelter_id": shelter_id,
+                    "need": key,
+                    "item": run["item"],
+                    "size": run["size"],
+                    "quantity": moving,
+                    "status": held_as,
+                    "version": 1,
+                    "promised_at": now,
+                }
+                if "expires_at" in run:
+                    moved["expires_at"] = run["expires_at"]
+                writes += [
+                    self._update(
+                        "RUN", run_id,
+                        "SET #quantity = :staying, #version = #version + :one",
+                        "#version = :version AND #status = :status AND #quantity = :had",
+                        staying=staying, one=1, version=run["version"], status=run["status"], had=run["quantity"],
+                    ),
+                    self._update(
+                        "BUNDLE", run["bundle_id"],
+                        "SET #quantity = :staying",
+                        "#run_id = :run AND #status = :held AND #quantity = :had",
+                        staying=staying, run=run_id, held=held_as, had=run["quantity"],
+                    ),
+                    self._put(part),
+                    self._put(moved),
+                ]
+            else:
+                moved_id = run_id
+                writes.append(
+                    self._update(
+                        "RUN", run_id,
+                        "SET #shelter_id = :shelter, #need = :need, #promised_at = :now, #status = :held, "
+                        "#version = #version + :one",
+                        "#version = :version AND #status = :status",
+                        shelter=shelter_id, need=key, now=now, held=held_as, one=1,
+                        version=run["version"], status=run["status"],
+                    )
+                )
+            if not leftovers:
+                # Only while this many are still too many for the first shelter.
+                writes.append(
+                    self._update(
+                        "NEED", run["need"],
+                        "SET #still_needed = #still_needed + :quantity",
+                        "#still_needed <= :spare",
+                        quantity=moving, spare=-moving,
+                    )
+                )
+            writes.append(
                 self._update(
                     "NEED", key,
                     "SET #still_needed = #still_needed - :quantity",
                     "#still_needed >= :quantity",
-                    quantity=run["quantity"],
-                ),
-                self._event(
-                    "rerouted", run["volunteer_name"],
-                    f"is now taking {label} to {to['name']}, not {old['name']}",
-                ),
-            ]
-            return writes, {"run_id": run_id, "message": f"New destination: {to['name']}, {to['area']}."}
+                    quantity=moving,
+                )
+            )
+            if leftovers:
+                text = f"is taking {label} left over on to {to['name']}"
+                message = f"Take {label} to {to['name']}, {to['area']}."
+                if staying:
+                    message += f" You still have {staying} left over."
+            else:
+                old = self._get("SHELTER", run["shelter_id"])
+                if staying:
+                    text = f"is now taking {label} to {to['name']} and the other {staying} to {old['name']}"
+                    message = (
+                        f"Take {label} to {to['name']}, {to['area']}. "
+                        f"The other {staying} still {'goes' if staying == 1 else 'go'} to {old['name']}."
+                    )
+                else:
+                    text = f"is now taking {label} to {to['name']}, not {old['name']}"
+                    message = f"New destination: {to['name']}, {to['area']}."
+            writes.append(self._event("rerouted", run["volunteer_name"], text))
+            return writes, {"run_id": run_id, "moved_run_id": moved_id, "moved": moving, "message": message}
 
-        details = {"run": run_id, "volunteer": volunteer_id, "version": version, "shelter": shelter_id}
+        details = {
+            "run": run_id, "volunteer": volunteer_id, "version": version, "shelter": shelter_id, "quantity": quantity,
+        }
         return self._change("reroute", request_id, details, attempt)
 
     # -------------------------------------------------- shelters and donations

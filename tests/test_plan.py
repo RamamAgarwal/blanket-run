@@ -152,11 +152,18 @@ def test_8_leftovers_go_back_to_stock(world):
 
     answer = world.deliver(run, "v1", 2, 3, tap())
 
+    # The 2 left over are still on the volunteer's vehicle, so they are not in stock yet.
     assert answer["left_over"] == 2
-    [leftover] = [b for b in world._list("BUNDLE") if b["status"] == "available"]
-    assert (leftover["quantity"], leftover["point_id"]) == (2, "point")
     assert world.need("home")["delivered"] == 3
     assert world.need("home")["still_needed"] == 2
+    totals = world.board()["totals"]
+    assert totals == {"donated": 5, "in_stock": 0, "on_the_road": 2, "delivered": 3, "holds": True}
+    world.audit()
+
+    world.cancel(answer["left_over_run_id"], "v1", 1, tap())  # brought back to the collection point
+
+    [leftover] = [b for b in world._list("BUNDLE") if b["status"] == "available"]
+    assert (leftover["quantity"], leftover["point_id"]) == (2, "point")
     totals = world.board()["totals"]
     assert totals == {"donated": 5, "in_stock": 2, "on_the_road": 0, "delivered": 3, "holds": True}
     world.claim("v2", leftover["sk"], "home", tap())  # and it can go out again
@@ -168,7 +175,7 @@ KINDS = [("blanket", "single"), ("jacket", "child")]
 
 def random_action(world, rng):
     """Do one thing a real person might do, sensible or not. Returns its name."""
-    runs = [r for r in world._list("RUN") if r["status"] in ("claimed", "picked_up")]
+    runs = [r for r in world._list("RUN") if r["status"] in ("claimed", "picked_up", "returning")]
     shelter = rng.choice(["home", "near", "far"])
     choice = rng.choices(
         ["donate", "need", "claim", "pick_up", "deliver", "reroute", "cancel", "wait"],
@@ -181,7 +188,9 @@ def random_action(world, rng):
     elif choice == "claim":
         bundles = [b for b in world._list("BUNDLE") if b["status"] != "delivered"]
         if bundles:
-            world.claim(f"v{rng.randrange(50)}", rng.choice(bundles)["sk"], shelter, tap())
+            bundle = rng.choice(bundles)
+            part = rng.choice([None, None, rng.randint(1, bundle["quantity"] + 1)])  # sometimes only some of it
+            world.claim(f"v{rng.randrange(50)}", bundle["sk"], shelter, tap(), part)
     elif choice == "wait":
         world.clock.skip_minutes(rng.randint(5, 50))
     elif runs:
@@ -192,7 +201,8 @@ def random_action(world, rng):
         elif choice == "deliver":
             world.deliver(run["sk"], who, version, rng.randint(1, run["quantity"]), tap())
         elif choice == "reroute":
-            world.reroute(run["sk"], who, version, shelter, tap())
+            part = rng.choice([None, None, rng.randint(1, run["quantity"])])
+            world.reroute(run["sk"], who, version, shelter, tap(), part)
         else:
             world.cancel(run["sk"], who, version, tap())
     return choice
@@ -209,5 +219,5 @@ def test_9_the_stock_rule_holds_after_500_random_actions(world):
             refused[no.code] = refused.get(no.code, 0) + 1
         world.audit()  # after every single action, not only at the end
     print("\nworked:", worked, "\nrefused:", refused)
-    for action in ("donate", "need", "claim", "pick_up", "deliver", "cancel"):
+    for action in ("donate", "need", "claim", "pick_up", "deliver", "reroute", "cancel"):
         assert worked.get(action), f"the random run never managed to {action}"

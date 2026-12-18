@@ -15,7 +15,7 @@ import store as store_module
 import template
 from conftest import TABLE, all_at_once, tap
 from store import Refused, Store
-from test_plan import random_action
+from test_plan import KINDS, random_action
 
 
 class ConflictingClient:
@@ -272,3 +272,72 @@ def test_nonsense_requests_get_a_clear_answer(call):
     assert call("POST", "/needs", {"shelter_id": "home", "item": {}, "size": [], "request_id": tap()})[0] == 400
     assert call("POST", "/donations", {"point_id": "point", "item": "blanket", "size": "single", "quantity": 5})[0] == 400
     assert time.monotonic() - started < 2
+
+
+def test_part_of_a_bundle_and_part_of_a_load_through_the_handlers(call, world):
+    [bundle] = world.stock(5)
+    world.want("home", 3)
+    world.want("near", 5)
+    me = {"volunteer_id": "v1"}
+    body = {**me, "bundle_id": bundle, "shelter_id": "home"}
+
+    status, no = call("POST", "/runs", {**body, "request_id": tap()})  # the whole bundle is too many
+    assert (status, no["error"], no["still_needed"]) == (409, "NOT_NEEDED", 3)
+    status, run = call("POST", "/runs", {**body, "quantity": 3, "request_id": tap()})
+    assert status == 200 and run["left_behind"]["quantity"] == 2
+    status, again = call("POST", "/runs", {**body, "quantity": 3, "request_id": tap()})
+    assert (status, again["error"], again["run_id"]) == (409, "ALREADY_YOURS", run["run_id"])
+    assert call("POST", "/runs", {**body, "quantity": "3", "request_id": tap()})[0] == 400
+
+    path = f"/runs/{run['run_id']}"
+    assert call("POST", path + "/pickup", {**me, "version": 1, "request_id": tap()})[0] == 200
+    need = {"shelter_id": "home", "item": "blanket", "size": "single"}
+    assert call("POST", "/needs", {**need, "needed": 1, "request_id": tap()})[0] == 200
+    flag = next(r for r in call("GET", "/board")[1]["runs"] if r["sk"] == run["run_id"])["flag"]
+    assert (flag["too_many"], flag["offer"]["shelter_id"], flag["offer"]["quantity"]) == (2, "near", 2)
+    move = {**me, "version": 2, "shelter_id": "near", "quantity": 2, "request_id": tap()}
+    status, moved = call("POST", path + "/reroute", move)
+    assert status == 200 and moved["moved"] == 2 and moved["moved_run_id"] != run["run_id"]
+
+    assert call("POST", path + "/deliver", {**me, "version": 3, "quantity": 1, "request_id": tap()})[0] == 200
+    onward = f"/runs/{moved['moved_run_id']}"
+    status, part = call("POST", onward + "/deliver", {**me, "version": 1, "quantity": 1, "request_id": tap()})
+    assert status == 200 and part["left_over"] == 1
+    status, board = call("GET", "/board")
+    left = next(r for r in board["runs"] if r["sk"] == part["left_over_run_id"])
+    assert status == 200 and left["status"] == "returning" and board["totals"]["on_the_road"] == 1
+    back = f"/runs/{part['left_over_run_id']}/cancel"
+    assert call("POST", back, {**me, "version": 1, "request_id": tap()})[0] == 200
+    totals = call("GET", "/board")[1]["totals"]
+    assert (totals["in_stock"], totals["on_the_road"], totals["delivered"], totals["holds"]) == (3, 0, 2, True)
+    world.audit()
+
+
+def test_a_crowd_while_shelters_keep_changing_their_minds(world):
+    """Twelve people at once, and needs moving up and down the whole time."""
+    world.stock(120)
+    world.stock(40, "jacket", "child")
+    for shelter in ("home", "near", "far"):
+        world.want(shelter, 30)
+        world.want(shelter, 15, "jacket", "child")
+    problems, seen = [], []
+
+    def person(seed):
+        rng = random.Random(1000 + seed)
+        for step in range(45):
+            try:
+                if seed < 3:  # three of the twelve are shelters, and do nothing but change needs
+                    world.want(rng.choice(["home", "near", "far"]), rng.randint(0, 40), *rng.choice(KINDS))
+                else:
+                    random_action(world, rng)
+            except Refused as no:
+                if no.status >= 500:
+                    problems.append(no.code)
+            if step % 15 == 0:
+                seen.append(world.board()["totals"]["holds"])
+
+    with ThreadPoolExecutor(12) as pool:
+        list(pool.map(person, range(12)))
+    assert not problems
+    assert all(seen), "the board never showed a wrong sum, even in the middle of it"
+    world.audit()

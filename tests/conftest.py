@@ -86,22 +86,36 @@ class World(Store):
         self.pick_up(run_id, volunteer, 1, tap())
         return run_id
 
+    def on_board(self, run_id):
+        """A run as the screens see it, with its flag and offer if it has them."""
+        return next(r for r in self.board()["runs"] if r["sk"] == run_id)
+
+    def in_stock(self):
+        return sorted(b["quantity"] for b in self._list("BUNDLE") if b["status"] == "available")
+
     def audit(self):
         """Check every rule that must always hold, straight from the raw records."""
         bundles, runs = self._list("BUNDLE"), self._list("RUN")
         donated = sum(d["quantity"] for d in self._list("DONATION"))
         assert donated == sum(b["quantity"] for b in bundles), "donated = in stock + on the road + delivered"
 
-        moving = {r["sk"]: r for r in runs if r["status"] in ("claimed", "picked_up")}
+        for bundle in bundles:
+            assert bundle["quantity"] >= 1, "no empty bundles"
+            assert ("run_id" in bundle) == (bundle["status"] != "available"), "only stock has no run"
+
+        # "returning" is leftovers from a delivery, still on the volunteer's vehicle.
+        moving = {r["sk"]: r for r in runs if r["status"] in ("claimed", "picked_up", "returning")}
         held = {b["run_id"]: b for b in bundles if b["status"] in ("claimed", "picked_up")}
+        assert len(held) == sum(b["status"] in ("claimed", "picked_up") for b in bundles), "one bundle per run"
         assert moving.keys() == held.keys(), "each bundle on the road has exactly one run"
         for run_id, run in moving.items():
             assert held[run_id]["sk"] == run["bundle_id"]
-            assert held[run_id]["status"] == run["status"]
+            assert held[run_id]["status"] == ("picked_up" if run["status"] == "returning" else run["status"])
             assert held[run_id]["quantity"] == run["quantity"]
+            assert ("need" in run) == (run["status"] != "returning"), "leftovers are promised to nobody"
 
         for need in self._list("NEED"):
-            promised = sum(r["quantity"] for r in moving.values() if r["need"] == need["sk"])
+            promised = sum(r["quantity"] for r in moving.values() if r.get("need") == need["sk"])
             delivered = sum(
                 r["delivered_quantity"] for r in runs if r["status"] == "delivered" and r["need"] == need["sk"]
             )

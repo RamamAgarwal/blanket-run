@@ -80,7 +80,10 @@ def get_board(store, body, path):
 
 @action
 def claim(store, body, path):
-    return store.claim(body.get("volunteer_id"), body.get("bundle_id"), body.get("shelter_id"), body.get("request_id"))
+    return store.claim(
+        body.get("volunteer_id"), body.get("bundle_id"), body.get("shelter_id"), body.get("request_id"),
+        body.get("quantity"),
+    )
 
 
 @action
@@ -103,7 +106,8 @@ def cancel(store, body, path):
 @action
 def reroute(store, body, path):
     return store.reroute(
-        path.get("run_id"), body.get("volunteer_id"), body.get("version"), body.get("shelter_id"), body.get("request_id")
+        path.get("run_id"), body.get("volunteer_id"), body.get("version"), body.get("shelter_id"),
+        body.get("request_id"), body.get("quantity"),
     )
 
 
