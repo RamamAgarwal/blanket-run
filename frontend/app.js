@@ -1,8 +1,9 @@
 "use strict";
 
 /* Blanket Run, the web page. No build step and no libraries.
-   It asks the API for the whole board every few seconds and draws one of four
-   screens from it. All rules live in the API; this page only explains them. */
+   It asks the API for the board every few seconds and draws one of four screens
+   from it. All rules live in the API; this page only explains them. The board is
+   public. To change anything you sign in, and the API checks the token you get. */
 
 const REFRESH_MS = 4000;
 const SCREENS = { board: "Board", run: "My run", shelter: "Shelter", point: "Collection point" };
@@ -10,7 +11,8 @@ const SCREENS = { board: "Board", run: "My run", shelter: "Shelter", point: "Col
 const state = {
   board: null,
   screen: "board",
-  me: { run: recall("run"), shelter: recall("shelter"), point: recall("point") }, // who you are on each screen
+  // Who you are signed in as on each screen: {id, name, token}, or null.
+  me: { run: recall("run"), shelter: recall("shelter"), point: recall("point"), organiser: null },
   form: {}, // what you have typed or chosen, kept while the page redraws
   notice: null,
   busy: false,
@@ -38,13 +40,18 @@ function h(spec, ...children) {
   return node;
 }
 
-// Kept per tab, so two tabs can be two different volunteers.
+// Kept per tab, so two tabs can be two different volunteers. The token is all that
+// is kept: a PIN is forgotten as soon as it has been sent.
 function recall(key) {
-  try { return sessionStorage.getItem("blanket-run-" + key) || ""; } catch { return ""; }
+  try { return JSON.parse(sessionStorage.getItem("blanket-run-who-" + key)); } catch { return null; }
 }
-function remember(key, value) {
-  state.me[key] = value;
-  try { sessionStorage.setItem("blanket-run-" + key, value); } catch { /* private mode */ }
+function remember(key, who) {
+  state.me[key] = who;
+  if (key === "organiser") return; // asked for every time, never stored
+  try {
+    if (who) sessionStorage.setItem("blanket-run-who-" + key, JSON.stringify(who));
+    else sessionStorage.removeItem("blanket-run-who-" + key);
+  } catch { /* private mode */ }
 }
 
 const byId = (list, id) => list.find((x) => x.sk === id);
@@ -60,12 +67,20 @@ function kind(item, size, quantity = 0) {
 const count = (quantity, item, size) => `${quantity} ${kind(item, size, quantity)}`;
 const sentence = (text) => text[0].toUpperCase() + text.slice(1);
 
-function km(a, b) {
+function straightKm(a, b) {
   const rad = (d) => (d * Math.PI) / 180;
   const [la1, lo1, la2, lo2] = [a.lat, a.lng, b.lat, b.lng].map((v) => rad(Number(v)));
   const s = Math.sin((la2 - la1) / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin((lo2 - lo1) / 2) ** 2;
   return 6371 * 2 * Math.asin(Math.sqrt(s));
 }
+
+/** How far from a to b: by road when that has been measured, otherwise a straight line. */
+function far(a, b) {
+  const road = state.board.roads[a.sk + "|" + b.sk];
+  const km = road ?? straightKm(a, b);
+  return { km, text: `${km.toFixed(1)} km ${how(road !== undefined)}` };
+}
+const how = (byRoad) => (byRoad ? "by road" : "in a straight line");
 
 // ------------------------------------------------------------ talking to the API
 
@@ -89,7 +104,7 @@ async function refresh({ force = false } = {}) {
   // Redraw only when something changed, and never under a finger or an open list.
   const { now, ...rest } = state.board || {};
   const picture = JSON.stringify([rest, Math.floor(now / 60)]);
-  const editing = document.activeElement?.matches("main select, main input");
+  const editing = document.activeElement?.matches("main select, main input, #foot input");
   if (force || (picture !== lastDrawn && !editing && !pointerDown)) {
     lastDrawn = picture;
     drawMain();
@@ -117,9 +132,10 @@ const unanswered = new Map();
 const STRAY_TAP_MS = 600;
 let answeredAt = -Infinity;
 
-async function act(path, body) {
-  if (state.busy || performance.now() - answeredAt < STRAY_TAP_MS) return null;
-  const tap = path + JSON.stringify(body);
+/** Send one change. `as` says which sign-in it is made with: "run", "shelter", "point" or "organiser". */
+async function act(path, body, as) {
+  if (state.busy || performance.now() - answeredAt < STRAY_TAP_MS || !state.me[as]) return null;
+  const tap = as + path + JSON.stringify(body);
   if (!unanswered.has(tap)) unanswered.set(tap, newRequestId());
   state.busy = true;
   state.notice = null;
@@ -130,21 +146,54 @@ async function act(path, body) {
     try {
       const answer = await fetch(API_BASE + path, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", authorization: "Bearer " + state.me[as].token },
         body: JSON.stringify({ ...body, request_id: unanswered.get(tap) }),
         signal: AbortSignal.timeout(15000),
       });
       if (answer.status >= 500 || answer.status === 429) continue;
-      result = { ok: answer.ok, ...(await answer.json()) };
+      result = { ok: answer.ok, status: answer.status, ...(await answer.json()) };
       unanswered.delete(tap);
     } catch { /* no connection: go round again with the same request ID */ }
   }
   state.busy = false;
-  state.notice = result
-    ? { kind: result.ok ? "yes" : "no", text: sentence(result.message), offer: result.next_best }
-    : { kind: "no", text: "We could not reach the board, so we do not know if that worked. Tap again: it will not count twice." };
+  if (result?.status === 401) {
+    remember(as, null); // the sign-in ran out, or was never good
+    state.notice = { kind: "no", text: "Your sign-in has run out. Please sign in again." };
+  } else {
+    state.notice = result
+      ? { kind: result.ok && result.holds !== false ? "yes" : "no", text: sentence(result.message), offer: result.next_best }
+      : { kind: "no", text: "We could not reach the board, so we do not know if that worked. Tap again: it will not count twice." };
+  }
   await refresh({ force: true });
   answeredAt = performance.now();
+  return result;
+}
+
+/** Sign in or sign up. The PIN goes straight to the API and is not kept here afterwards. */
+async function signIn(key, path, body) {
+  if (state.busy) return null;
+  state.busy = true;
+  state.notice = null;
+  draw();
+  let result = null;
+  try {
+    const answer = await fetch(API_BASE + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    result = { ok: answer.ok, ...(await answer.json()) };
+  } catch { /* no connection */ }
+  state.busy = false;
+  for (const typed of Object.keys(state.form)) if (typed.startsWith("pin-")) delete state.form[typed];
+  if (result?.ok && result.token) {
+    remember(key, { id: result.account_id, name: result.name, token: result.token });
+    state.notice = key === "organiser" ? null : { kind: "yes", text: sentence(result.message) };
+  } else {
+    state.notice = { kind: "no", text: result?.message ? sentence(result.message) : "We could not reach the board. Check your connection and try again." };
+  }
+  draw();
   return result;
 }
 
@@ -168,7 +217,7 @@ function drawMain() {
 }
 const main = () => document.getElementById("main");
 
-const myRuns = () => state.board?.runs.filter((r) => r.volunteer_id === state.me.run) ?? [];
+const myRuns = () => state.board?.runs.filter((r) => r.volunteer_id === state.me.run?.id) ?? [];
 const myFlagged = () => (state.me.run ? myRuns().filter((r) => r.flag) : []);
 
 /** Can any part of this be seen? Anything behind the messages at the top cannot.
@@ -229,15 +278,28 @@ function drawAlerts() {
 
 function drawFoot() {
   const foot = document.getElementById("foot");
-  if (!state.board.demo_mode) return foot.replaceChildren();
-  foot.replaceChildren(
-    h("p.quiet", "Demo with made-up people and places. No login: anyone can act as anyone."),
+  const credit = Object.keys(state.board.roads).length > 0 &&
+    h("p.quiet", "Road distances: OSRM, from map data © OpenStreetMap contributors.");
+  if (!state.board.demo_mode) return foot.replaceChildren(...[credit].filter(Boolean));
+  // Only the organiser can wipe the data, and is asked for the PIN every time.
+  const reset = async () => {
+    const who = await signIn("organiser", "/login", { account_id: "organiser", pin: state.form["pin-organiser"] ?? "" });
+    if (!who?.ok) return;
+    state.confirmReset = false;
+    state.form = {};
+    await act("/demo/reset", {}, "organiser");
+    remember("organiser", null);
+  };
+  foot.replaceChildren(...[
+    h("p.quiet", "Demo with made-up people and places."),
+    credit,
     state.confirmReset
       ? h("div.row",
-          button("Yes, wipe everything and start again", async () => { state.confirmReset = false; state.form = {}; await act("/demo/reset", {}); }),
-          button("Keep it", () => { state.confirmReset = false; drawFoot(); }, "plain"))
-      : button("Reset sample data", () => { state.confirmReset = true; drawFoot(); }, "plain"),
-  );
+          textBox("pin-organiser", "Organiser PIN", { type: "password", onkeydown: (e) => { if (e.key === "Enter") reset(); } }),
+          button("Wipe everything and start again", reset, "", { id: "reset-go" }),
+          button("Keep it", () => { state.confirmReset = false; delete state.form["pin-organiser"]; drawFoot(); }, "plain"))
+      : button("Reset sample data", () => { state.confirmReset = true; drawFoot(); }, "plain", { id: "reset" }),
+  ].filter(Boolean));
 }
 
 // ------------------------------------------------------------- shared pieces
@@ -254,9 +316,47 @@ function chooser(id, label, options, value, onpick, empty) {
       options.map(([v, text]) => h("option", { value: v, selected: v === value }, text))));
 }
 
-function whoAmI(key, label, people) {
-  return chooser("who-" + key, label, people, state.me[key], (v) => { remember(key, v); state.notice = null; draw(); }, "Choose…");
+/** A box to type in. What is typed is kept in state.form, so a redraw does not lose it. */
+function textBox(id, label, extra = {}) {
+  return h("label", { for: id }, label,
+    h("input", { id, type: "text", autocomplete: "off", autocapitalize: "words", value: state.form[id] ?? "", disabled: state.busy,
+      oninput: (e) => { state.form[id] = e.target.value; }, ...extra }));
 }
+
+/** The sign-in form for one screen. With `places` you choose from a list; without, you type your name. */
+function signInForm(key, { title, lead, places, placeLabel, canJoin }) {
+  const { demo, join_code_needed: needsCode } = state.board;
+  const joining = canJoin && state.form["joining-" + key];
+  const place = places && (places.some(([id]) => id === state.form["place-" + key]) ? state.form["place-" + key] : places[0]?.[0]);
+  const go = () => {
+    const pin = state.form["pin-" + key] ?? "";
+    if (places) return signIn(key, "/login", { account_id: place, pin });
+    const name = state.form["name-" + key] ?? "";
+    return joining
+      ? signIn(key, "/volunteers", { name, pin, join_code: state.form["code-" + key] ?? "" })
+      : signIn(key, "/login", { name, pin });
+  };
+  const onkeydown = (e) => { if (e.key === "Enter") go(); };
+  return h("div.panel.signin",
+    h("h1", title),
+    h("p", lead),
+    places
+      ? chooser("place-" + key, placeLabel, places, place, (v) => { state.form["place-" + key] = v; drawMain(); })
+      : textBox("name-" + key, "Your name", { maxlength: 30, onkeydown }),
+    textBox("pin-" + key, joining ? "Choose a PIN of 4 to 12 digits" : "PIN",
+      { type: "password", inputmode: "numeric", maxlength: 12, autocapitalize: "off", onkeydown }),
+    joining && needsCode && textBox("code-" + key, "Join code from the organiser", { autocapitalize: "off", onkeydown }),
+    h("div.row",
+      button(joining ? "Sign up" : "Sign in", go, "main", { id: "signin-" + key }),
+      canJoin && button(joining ? "I already have a PIN" : "New volunteer? Sign up",
+        () => { state.form["joining-" + key] = !joining; state.notice = null; draw(); }, "plain", { id: "join-" + key })),
+    demo && h("p.quiet", places
+      ? `Demo: the PIN for every sample place is ${demo.pin}.`
+      : `Demo: sign in as ${demo.volunteers.join(", ")}. The PIN for every sample person is ${demo.pin}.`));
+}
+
+const signedIn = (key) => h("p.quiet", `Signed in as ${state.me[key].name}. `,
+  button("Sign out", () => { remember(key, null); state.notice = null; draw(); }, "plain", { id: "signout-" + key }));
 
 /** A whole-number box with minus and plus. Redraws so hints beside it stay right. */
 function numberBox(id, label, fallback, { min, max, step = 1 }) {
@@ -347,8 +447,8 @@ function stockSum() {
       h("div.fill-stock", { style: `flex: ${t.in_stock} 0 0` }),
       h("div.fill-road", { style: `flex: ${t.on_the_road} 0 0` }),
       h("div.fill-done", { style: `flex: ${t.delivered} 0 0` })),
-    t.holds
-      ? h("p.verdict", "Every item is accounted for.")
+    t.holds ? h("p.verdict", "Every item is accounted for.")
+      : t.holds === null ? h("p.verdict", "Counting again: a lot is moving right now.")
       : h("p.verdict.bad", `These do not add up: ${t.in_stock + t.on_the_road + t.delivered} counted, ${t.donated} donated. Please tell the organisers.`));
 }
 
@@ -386,22 +486,27 @@ function needBar(n) {
 /* The page always says how many it means to take. If the bundle or the need changed
    since the screen was drawn, the API refuses and does not guess. */
 async function claim(bundle_id, shelter_id, quantity) {
-  const result = await act("/runs", { volunteer_id: state.me.run, bundle_id, shelter_id, quantity });
+  const result = await act("/runs", { bundle_id, shelter_id, quantity }, "run");
   if (result?.ok || result?.error === "ALREADY_YOURS") showRun(result.run_id);
 }
 
 function runScreen() {
-  const me = byId(state.board.volunteers, state.me.run);
-  const runs = me ? myRuns() : [];
+  const me = state.me.run;
+  if (!me) {
+    return [signInForm("run", {
+      title: "Who is carrying?", canJoin: true,
+      lead: "Sign in to claim a bundle. Your PIN means nobody else can claim, deliver or cancel in your name.",
+    })];
+  }
+  const runs = myRuns();
   return [
     h("div.panel",
-      h("h1", !me ? "Who is carrying?" : runs.length ? `Your run, ${me.name}` : `Choose a bundle, ${me.name}`),
-      whoAmI("run", "Your name", state.board.volunteers.map((v) => [v.sk, v.name])),
-      !me && h("p.quiet", "Pick your name to claim a bundle. There is no password in this version.")),
+      h("h1", runs.length ? `Your run, ${me.name}` : `Choose a bundle, ${me.name}`),
+      signedIn("run")),
     ...runs.map(runCard),
     h("section.panel",
       runs.length > 0 && h("h2", "Carry another bundle"),
-      me && h("p.quiet", `A claim holds the bundle for ${state.board.claim_minutes} minutes. If you have not picked it up by then, someone else can take it.`),
+      h("p.quiet", `A claim holds the bundle for ${state.board.claim_minutes} minutes. If you have not picked it up by then, someone else can take it.`),
       state.board.points.map((p) => claimList(p, me))),
   ];
 }
@@ -416,7 +521,7 @@ function claimList(p, me) {
       // Shelters that can take the whole bundle come first, then the nearest. A shelter
       // that needs fewer gets only that many, and the rest of the bundle stays in stock.
       const places = state.board.needs.filter((n) => n.item === b.item && n.size === b.size && n.still_needed > 0)
-        .map((n) => ({ ...n, place: shelter(n.shelter_id), km: km(p, shelter(n.shelter_id)), take: Math.min(b.quantity, n.still_needed) }))
+        .map((n) => ({ ...n, place: shelter(n.shelter_id), ...far(p, shelter(n.shelter_id)), take: Math.min(b.quantity, n.still_needed) }))
         .sort((x, y) => y.take - x.take || x.km - y.km);
       const chosen = places.find((n) => n.shelter_id === state.form[id]) || places[0];
       const part = chosen && chosen.take < b.quantity;
@@ -427,7 +532,7 @@ function claimList(p, me) {
             (part ? ` Take ${chosen.take} and leave the other ${b.quantity - chosen.take} here.` : ""))),
         chosen
           ? chooser(id, "Take it to", places.map((n) => [n.shelter_id,
-              `${n.place.name}, ${n.km.toFixed(1)} km` + (n.take < b.quantity ? `, needs only ${n.take}` : "")]),
+              `${n.place.name}, ${n.text}` + (n.take < b.quantity ? `, needs only ${n.take}` : "")]),
               chosen.shelter_id, (v) => { state.form[id] = v; drawMain(); })
           : h("p.quiet", "No shelter needs these right now."),
         chosen && button(part ? `Claim ${chosen.take} of ${b.quantity}` : "Claim", () => claim(b.sk, chosen.shelter_id, chosen.take), "main", {
@@ -438,7 +543,7 @@ function claimList(p, me) {
 }
 
 const sendFor = (r) => (what, extra = {}) =>
-  act(`/runs/${r.sk}/${what}`, { volunteer_id: r.volunteer_id, version: r.version, ...extra });
+  act(`/runs/${r.sk}/${what}`, { version: r.version, ...extra }, "run");
 
 function runCard(r) {
   if (r.status === "returning") return leftoverCard(r);
@@ -464,7 +569,7 @@ function runCard(r) {
     r.flag && changeOfPlan(r, to, send),
     h("div.route",
       h("div", h("p.quiet", "Collect from"), h("h3", from.name), h("p", from.area)),
-      h("div", h("p.quiet", `Take to, ${km(from, to).toFixed(1)} km from the collection point`), h("h3", to.name), h("p", to.area))),
+      h("div", h("p.quiet", `Take to, ${far(from, to).text} from the collection point`), h("h3", to.name), h("p", to.area))),
     picked
       ? h("div.panel",
           h("div.row",
@@ -497,7 +602,7 @@ function leftoverCard(r) {
       `${r.quantity === 1 ? "It counts" : "They count"} as on the road until you hand ${them} in.`),
     h("div.panel",
       offer
-        ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km from ${last.name}.`),
+        ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km ${how(offer.by_road)} from ${last.name}.`),
            h("div.row", button(offer.quantity < r.quantity ? `Take ${offer.quantity} to ${offer.shelter_name}` : `Take ${them} to ${offer.shelter_name}`,
              onward, "main", { id: "onward-" + r.sk }))]
         : h("p.quiet", `No other shelter needs ${kind(r.item, r.size)} right now.`),
@@ -521,7 +626,7 @@ function changeOfPlan(r, to, send) {
       (need.previous_needed > need.needed ? ` instead of ${need.previous_needed}` : "") +
       `. ${too_many === r.quantity ? "Your bundle is" : `${too_many} of your ${r.quantity} ${too_many === 1 ? "is" : "are"}`} no longer needed there.`),
     offer
-      ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km from ${to.name}.`),
+      ? [h("p", h("b", offer.shelter_name), ` in ${offer.area} still needs ${offer.still_needed}. It is ${offer.km} km ${how(offer.by_road)} from ${to.name}.`),
          offer.quantity < r.quantity && h("p", `Take ${offer.quantity} there.` +
            (keep ? ` The other ${keep} still ${keep === 1 ? "goes" : "go"} to ${to.name}.` : "") +
            (nowhere > 0 ? ` Nobody needs the last ${nowhere} yet.` : "")),
@@ -537,18 +642,24 @@ function changeOfPlan(r, to, send) {
 
 function shelterScreen() {
   const { shelters, needs, catalogue } = state.board;
-  const s = shelter(state.me.shelter);
+  const s = state.me.shelter && shelter(state.me.shelter.id);
+  if (!s) {
+    return [signInForm("shelter", {
+      title: "Which shelter are you?", placeLabel: "Your shelter",
+      places: shelters.map((x) => [x.sk, `${x.name}, ${x.area}`]),
+      lead: "Sign in to say what you need. Only your shelter can change its own numbers.",
+    })];
+  }
   const heading = h("div.panel",
-    h("h1", s ? s.name : "Which shelter are you?"),
-    whoAmI("shelter", "Your shelter", shelters.map((x) => [x.sk, `${x.name}, ${x.area}`])),
-    s && h("p", "Keep these numbers right and volunteers will follow them. If you need less, lower the total: anyone already on the way is sent somewhere else."));
-  if (!s) return [heading];
+    h("h1", s.name),
+    signedIn("shelter"),
+    h("p", "Keep these numbers right and volunteers will follow them. If you need less, lower the total: anyone already on the way is sent somewhere else."));
 
   const mine = needs.filter((n) => n.shelter_id === s.sk);
   const kinds = Object.entries(catalogue).flatMap(([item, c]) => c.sizes.map((size) => [item, size]));
   const unasked = kinds.filter(([item, size]) => !mine.some((n) => n.item === item && n.size === size));
   const save = async (item, size, needed, id) => {
-    const result = await act("/needs", { shelter_id: s.sk, item, size, needed });
+    const result = await act("/needs", { item, size, needed }, "shelter");
     if (!result?.ok) return;
     delete state.form[id];
     const names = result.flagged.map((f) => f.volunteer_name);
@@ -593,11 +704,15 @@ function needEditor(n, save) {
 
 function pointScreen() {
   const { points, catalogue, bundle_size: five, max_donation: most, runs } = state.board;
-  const p = point(state.me.point);
-  const heading = h("div.panel",
-    h("h1", p ? p.name : "Which collection point are you?"),
-    whoAmI("point", "Your collection point", points.map((x) => [x.sk, `${x.name}, ${x.area}`])));
-  if (!p) return [heading];
+  const p = state.me.point && point(state.me.point.id);
+  if (!p) {
+    return [signInForm("point", {
+      title: "Which collection point are you?", placeLabel: "Your collection point",
+      places: points.map((x) => [x.sk, `${x.name}, ${x.area}`]),
+      lead: "Sign in to add donations. Only your collection point can add to its own stock.",
+    })];
+  }
+  const heading = h("div.panel", h("h1", p.name), signedIn("point"));
 
   const kinds = Object.entries(catalogue).flatMap(([item, c]) => c.sizes.map((size) => `${item}|${size}`));
   const chosen = state.form.giveKind || kinds[0];
@@ -607,7 +722,7 @@ function pointScreen() {
   const full = Math.floor(typed / five), rest = typed % five;
   const packs = [full && `${full} ${full === 1 ? "bundle" : "bundles"} of ${five}`, rest && `1 bundle of ${rest}`].filter(Boolean).join(" and ");
   const add = async () => {
-    const result = await act("/donations", { point_id: p.sk, item, size, quantity: Number(typed) });
+    const result = await act("/donations", { item, size, quantity: Number(typed) }, "point");
     if (!result?.ok) return;
     delete state.form.give;
     state.notice = { kind: "yes", text: `${sentence(result.message)} Write these tags on them: ${result.bundle_ids.join(", ")}.` };
@@ -642,6 +757,9 @@ function pointScreen() {
               h("b.number", `${g.length} × ${g[0].quantity}`)), h("div.row", g.map((b) => tag(b.sk))))))
           : h("p.quiet", "Nothing in stock. Add a donation above."))),
     ),
+    h("section.panel", h("h2", "Check the count"),
+      h("p.quiet", "The board adds up what is live right now. This goes back through every donation and every bundle since the start and adds them all again."),
+      h("div", button("Recount every record", () => act("/recount", {}, "point"), "", { id: "recount" }))),
   ];
 }
 

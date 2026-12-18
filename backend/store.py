@@ -14,8 +14,14 @@ Step 4 is what keeps messages honest. A cancelled write can mean "someone took
 this bundle" or only "someone else touched the same shelter a moment ago". We
 never guess which from the error. We read again, and either refuse for a real
 reason or try again.
+
+Records that are still in play (stock, runs on the road) are kept apart from
+history. When a run ends or a bundle is delivered, its record moves to "RUN_DONE"
+or "BUNDLE_DONE" in the same transaction. So the board reads only what is live,
+and costs the same at midnight as it did at the start of the evening.
 """
 
+import collections
 import hashlib
 import json
 import math
@@ -28,6 +34,7 @@ from decimal import Decimal
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
+import auth
 from catalogue import BUNDLE_SIZE, MAX_DONATION, describe, is_known, kind_name
 
 _to_dynamo = TypeSerializer().serialize
@@ -46,6 +53,9 @@ ON_THE_ROAD = ("claimed", "picked_up")
 # A run is "returning" while a volunteer still holds leftovers from a delivery.
 CARRYING = ON_THE_ROAD + ("returning",)
 TAG_LETTERS = "ACDEFHJKLMNPQRTUVWXY3479"  # no look-alikes such as O/0 or I/1
+ORGANISER = "organiser"
+MAX_WRONG_PINS = 5
+LOCK_MINUTES = 5
 
 
 class Refused(Exception):
@@ -65,6 +75,18 @@ def distance_km(a, b):
     lat1, lng1, lat2, lng2 = (math.radians(float(v)) for v in (a["lat"], a["lng"], b["lat"], b["lng"]))
     h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2
     return round(6371 * 2 * math.asin(math.sqrt(h)), 1)
+
+
+def road_or_line(roads, a, b):
+    """(km from a to b, True if that is by road). A straight line if we have no road figure."""
+    by_road = roads.get(f"{a['sk']}|{b['sk']}")
+    return (by_road, True) if by_road is not None else (distance_km(a, b), False)
+
+
+def volunteer_account(name):
+    """The account ID for a volunteer's name: "Zoya K." and "zoya k" are the same person."""
+    letters = "".join(c for c in name.casefold() if c.isalnum()) if isinstance(name, str) else ""
+    return "vol-" + letters if letters else None
 
 
 def flagged_runs(needs, runs):
@@ -91,18 +113,16 @@ def flagged_runs(needs, runs):
     return flags
 
 
-def stock_sum(donations, bundles):
+def stock_sum(donated, bundles, delivered):
     """The rule on the board: donated = in stock + on the road + delivered.
 
-    The two sides come from different records. Donations are written once and
-    never edited; bundles change with every action. So the sum is a real check.
+    The three parts come from different records: a running total of donations, the
+    bundles that are live right now, and what each shelter has received. So the sum
+    is a real check, and it never has to read history. `Store.recount` does the
+    slow version, from every donation and every bundle there has ever been.
     """
-    by_status = {"available": 0, "claimed": 0, "picked_up": 0, "delivered": 0}
-    for bundle in bundles:
-        by_status[bundle["status"]] += bundle["quantity"]
-    donated = sum(d["quantity"] for d in donations)
-    in_stock, delivered = by_status["available"], by_status["delivered"]
-    on_the_road = by_status["claimed"] + by_status["picked_up"]
+    in_stock = sum(b["quantity"] for b in bundles if b["status"] == "available")
+    on_the_road = sum(b["quantity"] for b in bundles if b["status"] in ON_THE_ROAD)
     return {
         "donated": donated,
         "in_stock": in_stock,
@@ -119,6 +139,7 @@ class Store:
         self.claim_minutes = claim_minutes
         self.clock = clock
         self.before_write = lambda: None  # the tests use this to line up races
+        self.cancelled = collections.Counter()  # why DynamoDB cancelled writes, for local/aws_check.py
 
     # ---------------------------------------------------------------- reading
 
@@ -152,27 +173,106 @@ class Store:
             raise Refused("NOT_FOUND", f"That {what} could not be found.", 404)
         return found
 
+    def _find_run(self, run_id):
+        """A run, whether it is still going or already history."""
+        if not (isinstance(run_id, str) and run_id):
+            return None
+        return self._get("RUN", run_id) or self._get("RUN_DONE", run_id)
+
+    def _delivered_bundle(self, bundle_id):
+        """The newest delivered bundle that carried this tag, if there was one."""
+        if not (isinstance(bundle_id, str) and bundle_id):
+            return None
+        found = self.client.query(
+            TableName=self.table,
+            KeyConditionExpression="pk = :pk AND begins_with(sk, :tag)",
+            ExpressionAttributeValues={":pk": {"S": "BUNDLE_DONE"}, ":tag": {"S": bundle_id + "#"}},
+            ConsistentRead=True, ScanIndexForward=False, Limit=1,
+        )["Items"]
+        return _plain(found[0]) if found else None
+
+    def _roads(self):
+        """{"from|to": km by road} for the pairs of places that have been measured."""
+        saved = self._get("ROADS", "ROADS")
+        return json.loads(saved["km"]) if saved else {}
+
+    def _donated(self):
+        return (self._get("TOTALS", "TOTALS") or {"donated": 0})["donated"]
+
+    def recount(self):
+        """Add up every donation and every bundle there has ever been.
+
+        This is the slow, thorough version of the sum on the board. It reads all of
+        history, a page at a time, so it runs only when someone asks for it.
+        """
+        donations = self._list("DONATION")
+        live, done, needs = self._list("BUNDLE"), self._list("BUNDLE_DONE"), self._list("NEED")
+        donated = sum(d["quantity"] for d in donations)
+        in_stock = sum(b["quantity"] for b in live if b["status"] == "available")
+        on_the_road = sum(b["quantity"] for b in live if b["status"] in ON_THE_ROAD)
+        delivered = sum(b["quantity"] for b in done)
+        holds = (
+            donated == in_stock + on_the_road + delivered
+            and donated == self._donated()
+            and delivered == sum(n["delivered"] for n in needs)
+        )
+        counted = f"{len(donations)} donations and {len(live) + len(done)} bundles"
+        return {
+            "donations": len(donations),
+            "bundles": len(live) + len(done),
+            "donated": donated,
+            "in_stock": in_stock,
+            "on_the_road": on_the_road,
+            "delivered": delivered,
+            "holds": holds,
+            "message": (
+                f"Recounted {counted} from the first record: {donated} donated = {in_stock} in stock "
+                f"+ {on_the_road} on the road + {delivered} delivered."
+                if holds
+                else f"Recounted {counted}, and they do not add up. Please tell the organisers."
+            ),
+        }
+
+    def _count_stock(self):
+        """(totals, bundles, needs) for the board.
+
+        The count is several reads, and an action landing between two of them can
+        make the sum look wrong for an instant. So a sum that does not add up is only
+        believed when a second look finds exactly the same records: nothing moved, so
+        that picture is a true one. totals["holds"] is then False. If the records keep
+        moving, "holds" is None, which means "busy, look again", not "wrong".
+        """
+        before = None
+        for look in range(6):
+            time.sleep(0.03 * look)
+            bundles, needs = self._list("BUNDLE"), self._list("NEED")
+            totals = stock_sum(self._donated(), bundles, sum(n["delivered"] for n in needs))
+            if totals["holds"]:
+                break
+            picture = (
+                totals["donated"],
+                sorted((b["sk"], b["status"], b["quantity"]) for b in bundles),
+                sorted((n["sk"], n["delivered"]) for n in needs),
+            )
+            if picture == before:
+                break
+            before, totals["holds"] = picture, None
+        return totals, bundles, needs
+
     def board(self):
         """Everything the screens need, in one answer."""
         self._release_expired()
-        # A board is several reads. An action landing between them can make the sum
-        # look wrong for an instant, so look again before reporting a mismatch. A
-        # real mismatch is still there on the third look, and the board shows it.
-        for _ in range(3):
-            donations, bundles = self._list("DONATION"), self._list("BUNDLE")
-            totals = stock_sum(donations, bundles)
-            if totals["holds"]:
-                break
+        totals, bundles, needs = self._count_stock()
         points, shelters = self._list("POINT"), self._list("SHELTER")
-        needs, runs = self._list("NEED"), self._list("RUN")
+        runs, roads = self._list("RUN"), self._roads()
         flags = flagged_runs(needs, runs)
         active = [r for r in runs if r["status"] in CARRYING]
         for run in active:
             if run["status"] == "returning":
-                run["offer"] = self._offer(run, run["quantity"], needs, shelters)
+                run["offer"] = self._offer(run, run["quantity"], needs, shelters, roads)
             elif run["sk"] in flags:
                 spare = flags[run["sk"]]
-                run["flag"] = {"too_many": spare, "offer": self._offer(run, spare, needs, shelters)}
+                run["flag"] = {"too_many": spare, "offer": self._offer(run, spare, needs, shelters, roads)}
         return {
             "now": self.clock(),
             "claim_minutes": self.claim_minutes,
@@ -181,15 +281,15 @@ class Store:
             "totals": totals,
             "points": points,
             "shelters": shelters,
-            "volunteers": sorted(self._list("VOLUNTEER"), key=lambda v: v["name"]),
+            "roads": roads,
             "needs": needs,
-            "bundles": [b for b in bundles if b["status"] != "delivered"],
+            "bundles": bundles,
             "runs": sorted(active, key=lambda r: r["promised_at"], reverse=True),
             "events": self._list("EVENT", newest_first=True, limit=25),
         }
 
     @staticmethod
-    def _offer(run, spare, needs, shelters):
+    def _offer(run, spare, needs, shelters, roads):
         """Where else could `spare` items from this run go?
 
         Best is a shelter that can take all of them, and the nearest of those. If none
@@ -197,20 +297,22 @@ class Store:
         """
         places = {s["sk"]: s for s in shelters}
         last = run.get("shelter_id") or run.get("from_shelter_id")
-        options = [
-            {
-                "shelter_id": n["shelter_id"],
-                "shelter_name": places[n["shelter_id"]]["name"],
-                "area": places[n["shelter_id"]]["area"],
-                "still_needed": n["still_needed"],
-                "quantity": min(spare, n["still_needed"]),
-                "km": distance_km(places[last], places[n["shelter_id"]]),
-            }
-            for n in needs
-            if n["shelter_id"] != last
-            and (n["item"], n["size"]) == (run["item"], run["size"])
-            and n["still_needed"] >= 1
-        ]
+        options = []
+        for n in needs:
+            if n["shelter_id"] == last or (n["item"], n["size"]) != (run["item"], run["size"]) or n["still_needed"] < 1:
+                continue
+            km, by_road = road_or_line(roads, places[last], places[n["shelter_id"]])
+            options.append(
+                {
+                    "shelter_id": n["shelter_id"],
+                    "shelter_name": places[n["shelter_id"]]["name"],
+                    "area": places[n["shelter_id"]]["area"],
+                    "still_needed": n["still_needed"],
+                    "quantity": min(spare, n["still_needed"]),
+                    "km": km,
+                    "by_road": by_road,
+                }
+            )
         return min(options, key=lambda o: (-o["quantity"], o["km"], o["shelter_id"]), default=None)
 
     def _next_best(self, bundle, shelter_id, wanted):
@@ -224,7 +326,7 @@ class Store:
         points = {p["sk"]: p for p in self._list("POINT")}
         shelters = {s["sk"]: s for s in self._list("SHELTER")}
         here = points[bundle["point_id"]]
-        needs = self._list("NEED")
+        needs, roads = self._list("NEED"), self._roads()
         best = None
         for other in self._list("BUNDLE"):
             if other["status"] != "available":
@@ -237,7 +339,7 @@ class Store:
                     continue
                 same_shelter = need["shelter_id"] == shelter_id
                 same_kind = (other["item"], other["size"]) == (bundle["item"], bundle["size"])
-                km = distance_km(here, points[other["point_id"]])
+                km = road_or_line(roads, here, points[other["point_id"]])[0]
                 rank = (not same_shelter, not same_kind, abs(taking - wanted), km, other["sk"], need["sk"])
                 if best is None or rank < best[0]:
                     best = (rank, other, need, taking)
@@ -307,6 +409,7 @@ class Store:
             reasons = {r.get("Code", "None") for r in error.response.get("CancellationReasons", [])}
             if not reasons <= RETRYABLE:
                 raise
+            self.cancelled.update(reasons - {"None"})
             return False
 
     def _put(self, record):
@@ -331,6 +434,29 @@ class Store:
                 "ExpressionAttributeValues": {":" + k: _to_dynamo(v) for k, v in values.items()},
             }
         }
+
+    def _delete(self, pk, sk, only_if, **values):
+        return {
+            "Delete": {
+                "TableName": self.table,
+                "Key": {"pk": {"S": pk}, "sk": {"S": sk}},
+                "ConditionExpression": only_if,
+                "ExpressionAttributeNames": {"#" + n: n for n in set(re.findall(r"#(\w+)", only_if))},
+                "ExpressionAttributeValues": {":" + k: _to_dynamo(v) for k, v in values.items()},
+            }
+        }
+
+    def _finish(self, run, outcome, **more):
+        """The writes that end a run: it leaves the live list and is kept as history."""
+        done = {**run, "pk": "RUN_DONE", "status": outcome, "version": run["version"] + 1,
+                "ended_at": int(self.clock()), **more}
+        return [
+            self._delete(
+                "RUN", run["sk"], "#version = :version AND #status = :status",
+                version=run["version"], status=run["status"],
+            ),
+            self._put(done),
+        ]
 
     def _event(self, kind, who, text):
         now = self.clock()
@@ -375,10 +501,21 @@ class Store:
             raise Refused("BAD_REQUEST", "Say how many to take as a whole number, 1 or more.", 400)
 
         def attempt():
-            bundle = self._must_get("BUNDLE", bundle_id, "bundle")
+            bundle = self._get("BUNDLE", bundle_id) if isinstance(bundle_id, str) and bundle_id else None
+            if not bundle:
+                gone = self._delivered_bundle(bundle_id)
+                if not gone:
+                    raise Refused("NOT_FOUND", "That bundle could not be found.", 404)
+                raise Refused(
+                    "ALREADY_DELIVERED",
+                    "This bundle has already been delivered.",
+                    next_best=self._next_best(gone, shelter_id, quantity or gone["quantity"]),
+                )
             taking = bundle["quantity"] if quantity is None else quantity
             if bundle["status"] in ON_THE_ROAD:
                 holder = self._get("RUN", bundle["run_id"])
+                if not holder:  # that run ended between our two reads, so look again
+                    return None
                 if self._has_expired(holder):
                     self._release(holder)
                     return None
@@ -388,12 +525,6 @@ class Store:
                     "ALREADY_CLAIMED",
                     f"{holder['volunteer_name']} claimed this bundle first.",
                     claimed_by=holder["volunteer_name"],
-                    next_best=self._next_best(bundle, shelter_id, taking),
-                )
-            if bundle["status"] == "delivered":
-                raise Refused(
-                    "ALREADY_DELIVERED",
-                    "This bundle has already been delivered.",
                     next_best=self._next_best(bundle, shelter_id, taking),
                 )
             if taking > bundle["quantity"]:
@@ -495,13 +626,7 @@ class Store:
     def _back_to_stock(self, run, outcome):
         """The writes that end a run and put its bundle back in stock."""
         held_as = "picked_up" if run["status"] == "returning" else run["status"]
-        writes = [
-            self._update(
-                "RUN", run["sk"],
-                "SET #status = :outcome, #version = #version + :one",
-                "#version = :version AND #status = :status",
-                outcome=outcome, one=1, version=run["version"], status=run["status"],
-            ),
+        writes = self._finish(run, outcome) + [
             self._update(
                 "BUNDLE", run["bundle_id"],
                 "SET #status = :available REMOVE #run_id",
@@ -524,7 +649,9 @@ class Store:
 
     def _my_run(self, run_id, volunteer_id, version, allowed):
         """Read a run and check that this volunteer may act on it right now."""
-        run = self._must_get("RUN", run_id, "run")
+        run = self._find_run(run_id)
+        if not run:
+            raise Refused("NOT_FOUND", "That run could not be found.", 404)
         if run["volunteer_id"] != volunteer_id:
             raise Refused("NOT_YOURS", f"This run belongs to {run['volunteer_name']}.", 403)
         if run["status"] == "expired" or self._has_expired(run):
@@ -610,19 +737,24 @@ class Store:
             label = describe(quantity, run["item"], run["size"])
             text = f"delivered {label} to {shelter['name']}"
             message = f"Thank you. {label} handed to {shelter['name']}."
-            writes = [
-                self._update(
-                    "RUN", run_id,
-                    "SET #status = :delivered, #version = #version + :one, #delivered_quantity = :quantity",
-                    "#version = :version AND #status = :picked_up",
-                    delivered="delivered", picked_up="picked_up", one=1,
-                    version=run["version"], quantity=quantity,
+            writes = self._finish(run, "delivered", delivered_quantity=quantity) + [
+                # What was handed over leaves the live stock and is kept as history.
+                self._delete(
+                    "BUNDLE", run["bundle_id"], "#run_id = :run AND #status = :picked_up",
+                    run=run_id, picked_up="picked_up",
                 ),
-                self._update(
-                    "BUNDLE", run["bundle_id"],
-                    "SET #status = :delivered, #quantity = :quantity",
-                    "#run_id = :run AND #status = :picked_up",
-                    delivered="delivered", picked_up="picked_up", run=run_id, quantity=quantity,
+                self._put(
+                    {
+                        "pk": "BUNDLE_DONE",
+                        "sk": f"{run['bundle_id']}#{run_id}",
+                        "point_id": run["point_id"],
+                        "shelter_id": run["shelter_id"],
+                        "item": run["item"],
+                        "size": run["size"],
+                        "quantity": quantity,
+                        "status": "delivered",
+                        "at": int(self.clock()),
+                    }
                 ),
                 # The whole bundle was promised. What was not handed over is needed again.
                 self._update(
@@ -866,12 +998,105 @@ class Store:
             }
             label = describe(quantity, item, size)
             writes = [self._put(donation)] + [self._put(b) for b in bundles.values()]
+            writes.append(  # the running total the board uses, so it need not re-add every donation
+                {
+                    "Update": {
+                        "TableName": self.table,
+                        "Key": {"pk": {"S": "TOTALS"}, "sk": {"S": "TOTALS"}},
+                        "UpdateExpression": "ADD #donated :quantity",
+                        "ExpressionAttributeNames": {"#donated": "donated"},
+                        "ExpressionAttributeValues": {":quantity": _to_dynamo(quantity)},
+                    }
+                }
+            )
             writes.append(self._event("donated", point["name"], f"received {label}"))
             packs = "1 bundle" if len(sizes) == 1 else f"{len(sizes)} bundles"
             return writes, {"bundle_ids": list(bundles), "message": f"{label} added as {packs}."}
 
         details = {"point": point_id, "item": item, "size": size, "quantity": quantity}
         return self._change("donate", request_id, details, attempt)
+
+    # ---------------------------------------------------------------- sign-in
+
+    def set_pin(self, account_id, role, name, pin=None, salted=None):
+        """Give a volunteer, shelter or collection point a PIN. Only its salted hash is kept."""
+        salt, hashed = salted or auth.hash_pin(pin)
+        record = {"pk": "LOGIN", "sk": account_id, "role": role, "name": name, "salt": salt, "hash": hashed, "fails": 0}
+        self.client.put_item(TableName=self.table, Item={k: _to_dynamo(v) for k, v in record.items()})
+
+    def account_stamp(self, account_id):
+        """What a sign-in token is tied to, or None if there is no such account.
+
+        It is different after the account is removed and made again, or given a new
+        PIN, so a token from before no longer fits.
+        """
+        login = self._get("LOGIN", account_id) if isinstance(account_id, str) and account_id else None
+        return login["salt"] + login["hash"] if login and "hash" in login else None
+
+    def sign_in(self, account_id, pin, organiser_pin=None):
+        """Check a PIN. Returns who this is, or refuses.
+
+        Five wrong PINs in a row lock the account for five minutes, so a four-digit
+        PIN cannot simply be tried ten thousand times.
+        """
+        wrong = Refused("WRONG_PIN", "That name and PIN do not match.", 401)
+        if not (isinstance(account_id, str) and account_id and isinstance(pin, str) and pin):
+            raise wrong
+        login = self._get("LOGIN", account_id)
+        if account_id == ORGANISER:  # the organiser's PIN is part of the setup, not a record
+            login = {**(login or {}), "role": ORGANISER, "name": "Organiser"} if organiser_pin else None
+        now = int(self.clock())
+        if login and login.get("locked_until", 0) > now:
+            minutes = math.ceil((login["locked_until"] - now) / 60)
+            raise Refused(
+                "LOCKED",
+                f"Too many wrong PINs. Try again in {minutes} {'minute' if minutes == 1 else 'minutes'}.",
+                429,
+            )
+        if not login:
+            auth.hash_pin(pin)  # take as long as a real check, so a missing name looks like a wrong PIN
+            raise wrong
+        if account_id == ORGANISER:
+            right = auth.same(pin, organiser_pin)
+        else:
+            right = auth.pin_matches(pin, login["salt"], login["hash"])
+        key = {"pk": {"S": "LOGIN"}, "sk": {"S": account_id}}
+        if not right:
+            fails = self.client.update_item(
+                TableName=self.table, Key=key, UpdateExpression="ADD fails :one",
+                ExpressionAttributeValues={":one": {"N": "1"}}, ReturnValues="UPDATED_NEW",
+            )["Attributes"]["fails"]["N"]
+            if int(fails) >= MAX_WRONG_PINS:
+                self.client.update_item(
+                    TableName=self.table, Key=key, UpdateExpression="SET locked_until = :until, fails = :none",
+                    ExpressionAttributeValues={":until": {"N": str(now + LOCK_MINUTES * 60)}, ":none": {"N": "0"}},
+                )
+            raise wrong
+        if login.get("fails"):
+            self.client.update_item(
+                TableName=self.table, Key=key, UpdateExpression="SET fails = :none",
+                ExpressionAttributeValues={":none": {"N": "0"}},
+            )
+        return {"account_id": account_id, "role": login["role"], "name": login["name"]}
+
+    def sign_up(self, name, pin):
+        """A new volunteer chooses a name and a PIN."""
+        name = " ".join(name.split()) if isinstance(name, str) else ""
+        account_id = volunteer_account(name)
+        if not account_id or not 2 <= len(name) <= 30 or len(account_id) < 6:
+            raise Refused("BAD_REQUEST", "Enter your name, 2 to 30 letters.", 400)
+        if not (isinstance(pin, str) and re.fullmatch(r"\d{4,12}", pin)):
+            raise Refused("BAD_REQUEST", "Choose a PIN of 4 to 12 digits.", 400)
+        salt, hashed = auth.hash_pin(pin)
+        writes = [
+            self._put({"pk": "VOLUNTEER", "sk": account_id, "name": name}),
+            self._put({"pk": "LOGIN", "sk": account_id, "role": "volunteer", "name": name,
+                       "salt": salt, "hash": hashed, "fails": 0}),
+            self._event("joined", name, "joined as a volunteer"),
+        ]
+        if not self._write(writes):
+            raise Refused("NAME_TAKEN", "Someone already uses that name. Add an initial or a second name.")
+        return {"account_id": account_id, "role": "volunteer", "name": name}
 
     # -------------------------------------------------------------- demo data
 
@@ -885,6 +1110,13 @@ class Store:
             if "LastEvaluatedKey" not in page:
                 return
             scan["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    def set_roads(self, km):
+        """Save road distances: {"from|to": km}. See local/roads.py."""
+        self.client.put_item(
+            TableName=self.table,
+            Item={"pk": {"S": "ROADS"}, "sk": {"S": "ROADS"}, "km": {"S": json.dumps(km)}},
+        )
 
     def add_place(self, kind, place_id, **fields):
         """Add a collection point, shelter or volunteer."""

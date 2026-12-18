@@ -19,8 +19,9 @@ FRONTEND = ROOT / "frontend"
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "local")]
 
 os.environ.setdefault("DYNAMODB_ENDPOINT", "http://127.0.0.1:8000")
-os.environ.setdefault("TABLE_NAME", "blanket-run")
-os.environ.setdefault("DEMO_MODE", "true")
+# The rest of the settings are shared with "sam local start-api", so both behave alike.
+for _name, _value in json.loads((ROOT / "local" / "sam-env.json").read_text(encoding="utf-8"))["Parameters"].items():
+    os.environ.setdefault(_name, _value)
 
 import demo_data  # noqa: E402
 import handlers  # noqa: E402
@@ -55,6 +56,7 @@ class Web(BaseHTTPRequestHandler):
             if match and method == route_method:
                 event = {
                     "version": "2.0", "rawPath": path, "body": body or None, "isBase64Encoded": False,
+                    "headers": {name.lower(): value for name, value in self.headers.items()},
                     "pathParameters": {k: unquote(v) for k, v in match.groupdict().items()},
                 }
                 answer = getattr(handlers, name)(event, None)
@@ -96,6 +98,10 @@ def prepare():
         sys.exit("DynamoDB Local is not answering on port 8000. Run: docker compose up -d")
     if store.table not in tables:
         template.create_table(store.client, store.table)
+        demo_data.load(store)
+    elif store._list("POINT") and not store._list("LOGIN"):
+        # Left in DynamoDB Local by a version from before sign-in. It is only ever sample data here.
+        print("This table is from an older version of Blanket Run. Loading the sample data again.", flush=True)
         demo_data.load(store)
 
 

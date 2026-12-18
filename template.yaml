@@ -7,7 +7,21 @@ Parameters:
     Type: String
     Default: "false"
     AllowedValues: ["true", "false"]
-    Description: When true, anyone with the address can reset the data to the sample night.
+    Description: When true, the page shows the sample PIN and the organiser can reset to the sample night.
+  SessionSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: A long random string that signs the sign-in tokens. Keep it private and never reuse a sample one.
+  OrganiserPin:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: What the organiser types to reset the sample data.
+  JoinCode:
+    Type: String
+    Default: ""
+    Description: If set, new volunteers must type this to sign up. Leave empty to let anyone sign up.
   ClaimMinutes:
     Type: Number
     Default: 45
@@ -30,6 +44,9 @@ Globals:
         TABLE_NAME: !Ref Table
         CLAIM_MINUTES: !Ref ClaimMinutes
         DEMO_MODE: !Ref DemoMode
+        SESSION_SECRET: !Ref SessionSecret
+        ORGANISER_PIN: !Ref OrganiserPin
+        JOIN_CODE: !Ref JoinCode
         # Empty on AWS. local/sam-env.json fills it in to use DynamoDB Local.
         DYNAMODB_ENDPOINT: ""
 
@@ -57,8 +74,9 @@ Resources:
       CorsConfiguration:
         AllowOrigins: [!Ref WebOrigin]
         AllowMethods: [GET, POST]
-        AllowHeaders: [content-type]
-      # The page has no login, so limit how fast anyone can call it.
+        AllowHeaders: [content-type, authorization]
+      # The board is public, so limit how fast anyone can call it. Wrong PINs are also
+      # counted for each account, in backend/store.py.
       DefaultRouteSettings:
         ThrottlingRateLimit: 20
         ThrottlingBurstLimit: 40
@@ -70,6 +88,30 @@ Resources:
       Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
       Events:
         Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: GET, Path: "/board" } }
+
+  LoginFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.login
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/login" } }
+
+  SignUpFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.sign_up
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/volunteers" } }
+
+  RecountFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.recount
+      Policies: [{ DynamoDBReadPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/recount" } }
 
   ClaimFunction:
     Type: AWS::Serverless::Function

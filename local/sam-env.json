@@ -2,6 +2,9 @@
   "Parameters": {
     "TABLE_NAME": "blanket-run",
     "DYNAMODB_ENDPOINT": "http://dynamodb:8000",
-    "DEMO_MODE": "true"
+    "DEMO_MODE": "true",
+    "SESSION_SECRET": "for-this-laptop-only-never-use-on-aws-0123456789",
+    "ORGANISER_PIN": "organiser-on-this-laptop",
+    "JOIN_CODE": ""
   }
 }

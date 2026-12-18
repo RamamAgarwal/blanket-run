@@ -4,7 +4,14 @@ Every organisation and person here is made up. The areas are real parts of the
 city, and the positions are rough.
 """
 
+import json
 import uuid
+from pathlib import Path
+
+import auth
+
+# Every sample person and place signs in with this PIN. The page shows it in demo mode.
+PIN = "2026"
 
 POINTS = [
     ("point-gomti", "Gomti Nagar Library Desk", "Gomti Nagar", "26.8500", "80.9990"),
@@ -65,6 +72,15 @@ def load(store):
         store.add_place("SHELTER", place_id, name=name, area=area, lat=lat, lng=lng)
     for name in VOLUNTEERS:
         store.add_place("VOLUNTEER", volunteer_id(name), name=name)
+    salted = auth.hash_pin(PIN)  # worked out once and shared, so a reset stays quick
+    for place_id, name, *_ in POINTS:
+        store.set_pin(place_id, "point", name, salted=salted)
+    for place_id, name, *_ in SHELTERS:
+        store.set_pin(place_id, "shelter", name, salted=salted)
+    for name in VOLUNTEERS:
+        store.set_pin(volunteer_id(name), "volunteer", name, salted=salted)
+    # Driving distances between the sample places, looked up once by local/roads.py.
+    store.set_roads(json.loads((Path(__file__).parent / "roads.json").read_text(encoding="utf-8"))["km"])
 
     def tap():
         return "sample-" + uuid.uuid4().hex

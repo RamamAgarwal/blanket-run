@@ -1,6 +1,5 @@
 """Checks beyond the plan: conflicts, crowds, bad input, and the handlers."""
 
-import json
 import random
 import threading
 import time
@@ -10,11 +9,9 @@ import pytest
 from botocore.exceptions import ClientError
 
 import demo_data
-import handlers
 import store as store_module
-import template
-from conftest import TABLE, all_at_once, tap
-from store import Refused, Store
+from conftest import ORGANISER, TABLE, all_at_once, point, shelter, tap, volunteer
+from store import Refused
 from test_plan import KINDS, random_action
 
 
@@ -209,68 +206,52 @@ def test_the_rule_is_able_to_fail(world):
 # ------------------------------------------------------------------ handlers
 
 
-@pytest.fixture
-def call(world, monkeypatch):
-    """Call the API the way API Gateway does, using the routes in template.yaml."""
-    monkeypatch.setattr(handlers, "_store", Store(world.client, TABLE))
-
-    def call(method, path, body=None):
-        for route_method, pattern, name in template.routes():
-            match = pattern.match(path)
-            if match and route_method == method:
-                event = {"body": json.dumps(body) if body is not None else None, "pathParameters": match.groupdict()}
-                answer = getattr(handlers, name)(event, None)
-                return answer["statusCode"], json.loads(answer["body"])
-        raise AssertionError(f"no route for {method} {path}")
-
-    return call
-
-
 def test_sample_data_and_a_whole_run_through_the_handlers(call, world, monkeypatch):
     monkeypatch.setenv("DEMO_MODE", "true")
-    assert call("POST", "/demo/reset")[0] == 200
+    assert call("POST", "/demo/reset", {}, ORGANISER)[0] == 200
     status, board = call("GET", "/board")
     assert status == 200
     assert board["totals"]["holds"] and board["totals"]["donated"] == sum(d[3] for d in demo_data.DONATIONS)
     world.audit()
 
+    zoya, aarav = volunteer("vol-zoya"), volunteer("vol-aarav")
     bundle = next(b for b in board["bundles"] if b["status"] == "available" and b["size"] == "single")
-    body = {"volunteer_id": "vol-zoya", "bundle_id": bundle["sk"], "shelter_id": "shelter-charbagh"}
-    status, run = call("POST", "/runs", {**body, "request_id": tap()})
+    body = {"bundle_id": bundle["sk"], "shelter_id": "shelter-charbagh"}
+    status, run = call("POST", "/runs", {**body, "request_id": tap()}, zoya)
     assert status == 200
-    status, no = call("POST", "/runs", {**body, "volunteer_id": "vol-aarav", "request_id": tap()})
+    status, no = call("POST", "/runs", {**body, "request_id": tap()}, aarav)
     assert (status, no["claimed_by"]) == (409, "Zoya") and no["next_best"]
 
-    me = {"volunteer_id": "vol-zoya"}
     path = f"/runs/{run['run_id']}"
-    assert call("POST", path + "/pickup", {**me, "version": 1, "request_id": tap()})[0] == 200
-    need = {"shelter_id": "shelter-charbagh", "item": "blanket", "size": "single"}
-    status, lowered = call("POST", "/needs", {**need, "needed": 0, "request_id": tap()})
+    assert call("POST", path + "/pickup", {"version": 1, "request_id": tap()}, zoya)[0] == 200
+    need = {"item": "blanket", "size": "single"}
+    status, lowered = call("POST", "/needs", {**need, "needed": 0, "request_id": tap()}, shelter("shelter-charbagh"))
     assert status == 200 and lowered["flagged"][0]["volunteer_name"] == "Zoya"
     offer = next(r for r in call("GET", "/board")[1]["runs"] if r["sk"] == run["run_id"])["flag"]["offer"]
-    move = {**me, "version": 2, "shelter_id": offer["shelter_id"], "request_id": tap()}
-    assert call("POST", path + "/reroute", move)[0] == 200
-    assert call("POST", path + "/deliver", {**me, "version": 3, "quantity": 4, "request_id": tap()})[0] == 200
-    donation = {"point_id": "point-gomti", "item": "jacket", "size": "large", "quantity": 7, "request_id": tap()}
-    assert call("POST", "/donations", donation)[0] == 200
+    assert offer["by_road"] is True
+    move = {"version": 2, "shelter_id": offer["shelter_id"], "request_id": tap()}
+    assert call("POST", path + "/reroute", move, zoya)[0] == 200
+    assert call("POST", path + "/deliver", {"version": 3, "quantity": 4, "request_id": tap()}, zoya)[0] == 200
+    donation = {"item": "jacket", "size": "large", "quantity": 7, "request_id": tap()}
+    assert call("POST", "/donations", donation, point("point-gomti"))[0] == 200
     world.audit()
 
 
 def test_reset_is_refused_outside_demo_mode(call, world, monkeypatch):
     monkeypatch.delenv("DEMO_MODE", raising=False)
     world.stock(5)
-    status, no = call("POST", "/demo/reset")
+    status, no = call("POST", "/demo/reset", {}, ORGANISER)
     assert (status, no["error"]) == (403, "DEMO_ONLY")
     assert world.board()["totals"]["donated"] == 5
 
 
 def test_nonsense_requests_get_a_clear_answer(call):
     started = time.monotonic()
-    assert call("POST", "/runs", {})[0] == 404
-    assert call("POST", "/runs", [1])[0] == 400
-    assert call("POST", "/runs/nope/pickup", {"request_id": tap()})[0] == 404
-    assert call("POST", "/needs", {"shelter_id": "home", "item": {}, "size": [], "request_id": tap()})[0] == 400
-    assert call("POST", "/donations", {"point_id": "point", "item": "blanket", "size": "single", "quantity": 5})[0] == 400
+    assert call("POST", "/runs", {}, volunteer("v1"))[0] == 404
+    assert call("POST", "/runs", [1], volunteer("v1"))[0] == 400
+    assert call("POST", "/runs/nope/pickup", {"request_id": tap()}, volunteer("v1"))[0] == 404
+    assert call("POST", "/needs", {"item": {}, "size": [], "request_id": tap()}, shelter("home"))[0] == 400
+    assert call("POST", "/donations", {"item": "blanket", "size": "single", "quantity": 5}, point())[0] == 400
     assert time.monotonic() - started < 2
 
 
@@ -278,36 +259,36 @@ def test_part_of_a_bundle_and_part_of_a_load_through_the_handlers(call, world):
     [bundle] = world.stock(5)
     world.want("home", 3)
     world.want("near", 5)
-    me = {"volunteer_id": "v1"}
-    body = {**me, "bundle_id": bundle, "shelter_id": "home"}
+    me = volunteer("v1")
+    body = {"bundle_id": bundle, "shelter_id": "home"}
 
-    status, no = call("POST", "/runs", {**body, "request_id": tap()})  # the whole bundle is too many
+    status, no = call("POST", "/runs", {**body, "request_id": tap()}, me)  # the whole bundle is too many
     assert (status, no["error"], no["still_needed"]) == (409, "NOT_NEEDED", 3)
-    status, run = call("POST", "/runs", {**body, "quantity": 3, "request_id": tap()})
+    status, run = call("POST", "/runs", {**body, "quantity": 3, "request_id": tap()}, me)
     assert status == 200 and run["left_behind"]["quantity"] == 2
-    status, again = call("POST", "/runs", {**body, "quantity": 3, "request_id": tap()})
+    status, again = call("POST", "/runs", {**body, "quantity": 3, "request_id": tap()}, me)
     assert (status, again["error"], again["run_id"]) == (409, "ALREADY_YOURS", run["run_id"])
-    assert call("POST", "/runs", {**body, "quantity": "3", "request_id": tap()})[0] == 400
+    assert call("POST", "/runs", {**body, "quantity": "3", "request_id": tap()}, me)[0] == 400
 
     path = f"/runs/{run['run_id']}"
-    assert call("POST", path + "/pickup", {**me, "version": 1, "request_id": tap()})[0] == 200
-    need = {"shelter_id": "home", "item": "blanket", "size": "single"}
-    assert call("POST", "/needs", {**need, "needed": 1, "request_id": tap()})[0] == 200
+    assert call("POST", path + "/pickup", {"version": 1, "request_id": tap()}, me)[0] == 200
+    need = {"item": "blanket", "size": "single"}
+    assert call("POST", "/needs", {**need, "needed": 1, "request_id": tap()}, shelter("home"))[0] == 200
     flag = next(r for r in call("GET", "/board")[1]["runs"] if r["sk"] == run["run_id"])["flag"]
     assert (flag["too_many"], flag["offer"]["shelter_id"], flag["offer"]["quantity"]) == (2, "near", 2)
-    move = {**me, "version": 2, "shelter_id": "near", "quantity": 2, "request_id": tap()}
-    status, moved = call("POST", path + "/reroute", move)
+    move = {"version": 2, "shelter_id": "near", "quantity": 2, "request_id": tap()}
+    status, moved = call("POST", path + "/reroute", move, me)
     assert status == 200 and moved["moved"] == 2 and moved["moved_run_id"] != run["run_id"]
 
-    assert call("POST", path + "/deliver", {**me, "version": 3, "quantity": 1, "request_id": tap()})[0] == 200
+    assert call("POST", path + "/deliver", {"version": 3, "quantity": 1, "request_id": tap()}, me)[0] == 200
     onward = f"/runs/{moved['moved_run_id']}"
-    status, part = call("POST", onward + "/deliver", {**me, "version": 1, "quantity": 1, "request_id": tap()})
+    status, part = call("POST", onward + "/deliver", {"version": 1, "quantity": 1, "request_id": tap()}, me)
     assert status == 200 and part["left_over"] == 1
     status, board = call("GET", "/board")
     left = next(r for r in board["runs"] if r["sk"] == part["left_over_run_id"])
     assert status == 200 and left["status"] == "returning" and board["totals"]["on_the_road"] == 1
     back = f"/runs/{part['left_over_run_id']}/cancel"
-    assert call("POST", back, {**me, "version": 1, "request_id": tap()})[0] == 200
+    assert call("POST", back, {"version": 1, "request_id": tap()}, me)[0] == 200
     totals = call("GET", "/board")[1]["totals"]
     assert (totals["in_stock"], totals["on_the_road"], totals["delivered"], totals["holds"]) == (3, 0, 2, True)
     world.audit()
@@ -339,5 +320,7 @@ def test_a_crowd_while_shelters_keep_changing_their_minds(world):
     with ThreadPoolExecutor(12) as pool:
         list(pool.map(person, range(12)))
     assert not problems
-    assert all(seen), "the board never showed a wrong sum, even in the middle of it"
+    # None means the board said "busy, look again". False would be a false alarm.
+    assert False not in seen, "the board never claimed stock was missing, even in the middle of it"
+    assert seen.count(True) > len(seen) / 2, "and most of the time it could give the sum outright"
     world.audit()

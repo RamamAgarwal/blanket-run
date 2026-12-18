@@ -1,5 +1,6 @@
 """Test setup. Everything runs against a real DynamoDB Local, in its own table."""
 
+import json
 import sys
 import threading
 import time
@@ -14,6 +15,8 @@ from botocore.config import Config
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "local")]
 
+import auth  # noqa: E402
+import handlers  # noqa: E402
 import template  # noqa: E402
 from store import Refused, Store  # noqa: E402
 
@@ -75,7 +78,7 @@ class World(Store):
         return self._get("NEED", f"{shelter}#{item}#{size}")
 
     def run(self, run_id):
-        return self._get("RUN", run_id)
+        return self._find_run(run_id)  # still going, or history
 
     def bundle(self, bundle_id):
         return self._get("BUNDLE", bundle_id)
@@ -95,9 +98,16 @@ class World(Store):
 
     def audit(self):
         """Check every rule that must always hold, straight from the raw records."""
+        # Opening the board frees any claim that has run out, so do that before reading.
+        assert self.board()["totals"]["holds"] and self.recount()["holds"]
         bundles, runs = self._list("BUNDLE"), self._list("RUN")
+        delivered_bundles, old_runs = self._list("BUNDLE_DONE"), self._list("RUN_DONE")
         donated = sum(d["quantity"] for d in self._list("DONATION"))
-        assert donated == sum(b["quantity"] for b in bundles), "donated = in stock + on the road + delivered"
+        assert donated == sum(b["quantity"] for b in bundles + delivered_bundles), "nothing lost, nothing invented"
+        assert donated == self._donated(), "the running total matches the donations"
+        assert all(b["status"] in ("available", "claimed", "picked_up") for b in bundles), "live stock only"
+        assert all(r["status"] in ("claimed", "picked_up", "returning") for r in runs), "live runs only"
+        assert not {r["sk"] for r in runs} & {r["sk"] for r in old_runs}, "a run is live or history, never both"
 
         for bundle in bundles:
             assert bundle["quantity"] >= 1, "no empty bundles"
@@ -117,7 +127,7 @@ class World(Store):
         for need in self._list("NEED"):
             promised = sum(r["quantity"] for r in moving.values() if r.get("need") == need["sk"])
             delivered = sum(
-                r["delivered_quantity"] for r in runs if r["status"] == "delivered" and r["need"] == need["sk"]
+                r["delivered_quantity"] for r in old_runs if r["status"] == "delivered" and r["need"] == need["sk"]
             )
             assert need["delivered"] == delivered
             assert need["still_needed"] == need["needed"] - delivered - promised, "still needed adds up"
@@ -131,6 +141,69 @@ def world(client):
 def tap():
     """A new request ID, as the page makes for every tap."""
     return uuid.uuid4().hex
+
+
+SECRET = "a-secret-only-these-tests-know-0123456789"
+ORGANISER_PIN = "the-organiser-pin-in-tests"
+
+
+def volunteer(account):
+    return {"sub": account, "role": "volunteer", "name": account}
+
+
+def shelter(account):
+    return {"sub": account, "role": "shelter", "name": account}
+
+
+def point(account="point"):
+    return {"sub": account, "role": "point", "name": account}
+
+
+ORGANISER = {"sub": "organiser", "role": "organiser", "name": "Organiser"}
+
+
+SALTED = auth.hash_pin("7391")
+
+
+def signed_in(world, who, **when):
+    """A token for this person, as if they had just signed in. Gives them an account if they have none."""
+    if who["role"] == "organiser":
+        stamp = ORGANISER_PIN
+    else:
+        if not world.account_stamp(who["sub"]):
+            world.set_pin(who["sub"], who["role"], who["name"], salted=SALTED)
+        stamp = world.account_stamp(who["sub"])
+    return auth.make_token(SECRET, {**who, "key": auth.mark(SECRET, stamp)}, **when)
+
+
+@pytest.fixture
+def call(world, monkeypatch):
+    """Call the API the way API Gateway does, using the routes in template.yaml.
+
+    call("POST", "/runs", {...}, volunteer("v1")) sends that person's sign-in token.
+    Leave the last part out to call without signing in.
+    """
+    monkeypatch.setattr(handlers, "_store", world)
+    monkeypatch.setenv("SESSION_SECRET", SECRET)
+    monkeypatch.setenv("ORGANISER_PIN", ORGANISER_PIN)
+    monkeypatch.delenv("JOIN_CODE", raising=False)
+
+    def call(method, path, body=None, who=None, token=None):
+        if who:
+            token = signed_in(world, who)
+        for route_method, pattern, name in template.routes():
+            match = pattern.match(path)
+            if match and route_method == method:
+                event = {
+                    "body": json.dumps(body) if body is not None else None,
+                    "pathParameters": match.groupdict(),
+                    "headers": {"authorization": "Bearer " + token} if token else {},
+                }
+                answer = getattr(handlers, name)(event, None)
+                return answer["statusCode"], json.loads(answer["body"])
+        raise AssertionError(f"no route for {method} {path}")
+
+    return call
 
 
 def all_at_once(world, jobs):
