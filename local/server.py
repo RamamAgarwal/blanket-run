@@ -1,7 +1,9 @@
-"""Runs Blanket Run on this laptop, without SAM and without an AWS account.
+"""Runs Blanket Run without SAM and without an AWS account.
 
 It serves the web page and passes /api calls to the same handler functions that
-Lambda runs, using the routes in template.yaml. It is for development only.
+Lambda runs, using the routes in template.yaml. It is for a laptop and, with
+--public, for a small demo on the internet (see the Dockerfile). It does not
+replace API Gateway and Lambda: nothing here limits how fast requests may come.
 """
 
 import argparse
@@ -9,6 +11,7 @@ import json
 import mimetypes
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,8 +23,12 @@ sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "local")]
 
 os.environ.setdefault("DYNAMODB_ENDPOINT", "http://127.0.0.1:8000")
 # The rest of the settings are shared with "sam local start-api", so both behave alike.
-for _name, _value in json.loads((ROOT / "local" / "sam-env.json").read_text(encoding="utf-8"))["Parameters"].items():
+# They are published with the code, so the two secrets among them are for a laptop only.
+PUBLISHED = json.loads((ROOT / "local" / "sam-env.json").read_text(encoding="utf-8"))["Parameters"]
+for _name, _value in PUBLISHED.items():
     os.environ.setdefault(_name, _value)
+SECRETS = {"SESSION_SECRET": 32, "ORGANISER_PIN": 8}  # the fewest characters each may have
+MAX_BODY = 20_000  # bytes. A real request is a few hundred.
 
 import demo_data  # noqa: E402
 import handlers  # noqa: E402
@@ -33,6 +40,15 @@ ROUTES = template.routes()
 
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30  # seconds a connection may sit silent before it is closed
+
+    # With --public, one answer to "GET /board" is shared by everyone who asks within
+    # this many seconds, so a crowd of open pages costs no more than one. Any change
+    # throws the shared answer away, so nobody waits to see what they just did.
+    share_board_for = 0
+    board_lock = threading.Lock()
+    board = (0.0, None, None)  # (when it was worked out, the last change it includes, the answer)
+    last_change = object()
 
     def do_GET(self):
         self._serve("GET")
@@ -41,7 +57,14 @@ class Web(BaseHTTPRequestHandler):
         self._serve("POST")
 
     def _serve(self, method):
-        body = self.rfile.read(int(self.headers.get("content-length") or 0)).decode("utf-8", "replace")
+        try:
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            self.close_connection = True
+            return self._send(413, "text/plain", b"Request too large")
+        body = self.rfile.read(length).decode("utf-8", "replace")
         path = urlsplit(self.path).path
         if path.startswith("/api/"):
             self._api(method, path[4:], body)
@@ -59,9 +82,25 @@ class Web(BaseHTTPRequestHandler):
                     "headers": {name.lower(): value for name, value in self.headers.items()},
                     "pathParameters": {k: unquote(v) for k, v in match.groupdict().items()},
                 }
-                answer = getattr(handlers, name)(event, None)
+                if name == "get_board" and Web.share_board_for:
+                    answer = self._shared_board(event)
+                else:
+                    answer = getattr(handlers, name)(event, None)
+                if method == "POST":
+                    Web.last_change = object()
                 return self._send(answer["statusCode"], "application/json", answer["body"].encode())
         return self._send(404, "application/json", json.dumps({"message": "Not Found"}).encode())
+
+    @staticmethod
+    def _shared_board(event):
+        with Web.board_lock:  # one at a time: the others wait a moment and share the result
+            when, change, answer = Web.board
+            if change is not Web.last_change or time.monotonic() - when > Web.share_board_for:
+                change = Web.last_change  # noted before reading, so a change during the read is not missed
+                answer = handlers.get_board(event, None)
+                if answer["statusCode"] == 200:
+                    Web.board = (time.monotonic(), change, answer)
+            return answer
 
     def _file(self, path):
         wanted = FRONTEND / "index.html" if path == "/" else (FRONTEND / unquote(path).lstrip("/")).resolve()
@@ -85,10 +124,21 @@ class Web(BaseHTTPRequestHandler):
             super().log_message(text, *args)
 
 
-def prepare():
+def not_fit_for_the_internet():
+    """Why this copy must not be opened to everyone as it is, or None if it may be."""
+    for name, fewest in SECRETS.items():
+        value = os.environ.get(name, "")
+        if value == PUBLISHED.get(name):
+            return f"{name} is the one in local/sam-env.json, which anyone can read. Set your own in the environment."
+        if len(value) < fewest:
+            return f"{name} must have at least {fewest} characters."
+    return None
+
+
+def prepare(patience=30):
     """Wait for DynamoDB Local, then create the table and sample data if missing."""
     store = handlers.get_store()
-    for _ in range(30):
+    for _ in range(patience):
         try:
             tables = store.client.list_tables()["TableNames"]
             break
@@ -106,12 +156,18 @@ def prepare():
 
 
 if __name__ == "__main__":
-    options = argparse.ArgumentParser(description="Run Blanket Run on this laptop.")
+    options = argparse.ArgumentParser(description="Run Blanket Run without SAM.")
     options.add_argument("--port", type=int, default=8080)
     options.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to open it from a phone on the same Wi-Fi")
     options.add_argument("--prepare-only", action="store_true", help="create the table and sample data, then stop")
+    options.add_argument("--public", action="store_true", help="for a copy on the internet: refuse the laptop-only secrets")
     chosen = options.parse_args()
-    prepare()
+    if chosen.public:
+        problem = not_fit_for_the_internet()
+        if problem:
+            sys.exit("Not starting with --public. " + problem)
+        Web.share_board_for = 2
+    prepare(patience=300 if chosen.public else 30)  # a small shared machine starts DynamoDB Local slowly
     if chosen.prepare_only:
         print("The table and sample data are ready.")
         sys.exit()

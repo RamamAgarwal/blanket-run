@@ -63,6 +63,34 @@ Open http://localhost:3000/index.html. The first page takes about a minute, whil
 
 The options are in [samconfig.toml](samconfig.toml). SAM runs one call to a function at a time, so use the tests below to see 50 claims arrive together.
 
+## Put a demo on the internet
+
+This part is optional. For a link that anyone can open, the [Dockerfile](Dockerfile) packs the app and DynamoDB Local into one container, and [render.yaml](render.yaml) describes it for the free plan of [Render](https://render.com).
+
+It is the same Python code and the same DynamoDB Local as on a laptop, started by [local/container.py](local/container.py). It is not a deployment on AWS: Lambda, API Gateway and SAM play no part in that container. What it has from AWS is DynamoDB Local and boto3, AWS's open-source Python SDK.
+
+1. Push this repository to GitHub.
+2. In Render, choose New, then Blueprint, and pick the repository. Render reads `render.yaml`, builds the image and makes up the two secrets itself.
+3. Open the address Render gives you. To reset the sample data, copy `ORGANISER_PIN` from the service's Environment page in Render.
+
+What to expect on the free plan:
+
+- It goes to sleep after 15 minutes without visitors. The next visit can take two minutes, and starts a fresh sample night, because the data is kept in memory.
+- It gets a tenth of a processor, so an action takes about a second.
+- The container will not start with the secrets from `local/sam-env.json`, because those are published with the code.
+
+To try the same container on your own machine:
+
+```powershell
+docker build -t blanket-run-public .
+```
+
+```powershell
+docker run --rm -p 127.0.0.1:8091:10000 -e SESSION_SECRET="any-32-or-more-characters-of-your-own" -e ORGANISER_PIN="your-own-pin" blanket-run-public
+```
+
+Then open http://localhost:8091.
+
 ## Run the tests
 
 ```powershell
@@ -70,7 +98,7 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-There are 142 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
+There are 143 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
 
 - [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
 - [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
@@ -206,10 +234,11 @@ A stack without `DemoMode` starts with no shelters and no collection points. Vol
 - Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
 - When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.
 - The board reads every live record on each refresh, and the page refreshes every 4 seconds. That suits one city's night. A much larger drive would need paging or pushed updates.
+- The demo container has nothing that limits how fast requests may come. On AWS that is API Gateway's job.
 
 ## Credits
 
 Data and tools from other people:
 
 - The road distances in `backend/roads.json` were computed by the public [OSRM](https://project-osrm.org/) demo server (OSRM is under the BSD 2-Clause licence) from map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the Open Database Licence.
-- Tools this runs on, none of them copied into this repository: boto3 and AWS SAM CLI (Apache 2.0), DynamoDB Local (AWS's DynamoDB Local licence agreement), pytest and PyYAML (MIT), cfn-lint (MIT-0).
+- Tools this runs on, none of them copied into this repository: boto3 and AWS SAM CLI (Apache 2.0), DynamoDB Local (AWS's DynamoDB Local licence agreement), pytest and PyYAML (MIT), cfn-lint (MIT-0). The demo container is built on the official Python image (PSF licence) with OpenJDK (GPL 2 with the Classpath exception).

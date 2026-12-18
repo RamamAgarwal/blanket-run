@@ -317,3 +317,26 @@ def test_the_settings_for_a_laptop_are_complete_and_marked_as_such():
     settings = json.loads((Path(__file__).parent.parent / "local" / "sam-env.json").read_text())["Parameters"]
     assert len(settings["SESSION_SECRET"]) >= 32 and "laptop" in settings["SESSION_SECRET"]
     assert settings["ORGANISER_PIN"] and TABLE != settings["TABLE_NAME"]
+
+
+def test_a_copy_on_the_internet_refuses_the_secrets_published_with_the_code():
+    """local/server.py --public is how the Dockerfile starts the app for a public demo."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    server = [sys.executable, str(Path(__file__).parent.parent / "local" / "server.py"), "--public", "--prepare-only"]
+    plain = {k: v for k, v in os.environ.items() if k not in ("SESSION_SECRET", "ORGANISER_PIN")}
+
+    def start(**settings):  # each of these must stop before it touches the database
+        return subprocess.run(server, env={**plain, **settings}, capture_output=True, text=True, timeout=60)
+
+    nothing_set = start()
+    assert nothing_set.returncode != 0 and "SESSION_SECRET" in nothing_set.stderr
+    only_one = start(SESSION_SECRET="s" * 40)
+    assert only_one.returncode != 0 and "ORGANISER_PIN" in only_one.stderr
+    too_short = start(SESSION_SECRET="s" * 40, ORGANISER_PIN="1234")
+    assert too_short.returncode != 0 and "at least 8" in too_short.stderr
+    weak_secret = start(SESSION_SECRET="s" * 10, ORGANISER_PIN="p" * 12)
+    assert weak_secret.returncode != 0 and "at least 32" in weak_secret.stderr

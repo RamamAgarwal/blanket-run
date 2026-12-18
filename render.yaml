@@ -1,0 +1,17 @@
+# For a public demo on Render (render.com): one free web service, built from the
+# Dockerfile. Render makes up both secrets, so none is written in this repository.
+# The organiser PIN is then on the service's Environment page in Render.
+services:
+  - type: web
+    name: blanket-run
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/board
+    envVars:
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ORGANISER_PIN
+        generateValue: true
+      - key: DEMO_MODE
+        value: "true"
