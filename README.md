@@ -8,10 +8,10 @@ Built for [Winter Hacks](https://www.wemakedevs.org/aws/winter) by WeMakeDevs wi
 
 | Screen | Who uses it | What they do |
 |---|---|---|
-| Board | Everyone | See stock, needs, who is carrying what, and the stock sum |
-| My run | Volunteer | Claim a bundle or part of one, pick it up, accept a change of plan, deliver, deal with leftovers |
-| Shelter | Shelter contact | Raise or lower what they need |
-| Collection point | Coordinator | Add donations, which are split into bundles of 5 |
+| Board | Everyone, no sign-in | See stock, needs, who is carrying what, and the stock sum |
+| My run | Volunteer, with their name and PIN | Claim a bundle or part of one, pick it up, accept a change of plan, deliver, deal with leftovers |
+| Shelter | Shelter contact, with the shelter's PIN | Raise or lower what they need |
+| Collection point | Coordinator, with the point's PIN | Add donations, which are split into bundles of 5, and recount every record |
 
 ## Run it on Windows
 
@@ -31,9 +31,13 @@ docker compose up -d
 .\.venv\Scripts\python local\server.py
 ```
 
-Open http://localhost:8080. To be two volunteers at once, open two tabs and pick a different name in each.
+Open http://localhost:8080. The board needs no sign-in. The other screens ask for one:
 
-To open it from a phone on the same Wi-Fi, start the server with `--host 0.0.0.0` and go to `http://<laptop address>:8080`. Windows may ask to allow it through the firewall. Anyone on that Wi-Fi can then use it.
+- The sample night has eight volunteers, five shelters and four collection points. Every sample account has the PIN `2026`, and in demo mode the sign-in form says so.
+- You can also sign up as a new volunteer with your own name and PIN.
+- To be two volunteers at once, open two tabs and sign in as a different person in each.
+
+To open it from a phone on the same Wi-Fi, start the server with `--host 0.0.0.0` and go to `http://<laptop address>:8080`. Windows may ask to allow it through the firewall. Anyone on that Wi-Fi can then see the board, and changing anything still needs a PIN. On a laptop the page is plain HTTP, so only do this on Wi-Fi you trust.
 
 To see claims run out quickly, set a shorter time before starting the server:
 
@@ -41,7 +45,7 @@ To see claims run out quickly, set a shorter time before starting the server:
 $env:CLAIM_MINUTES = "1"
 ```
 
-Data is kept in memory. `docker compose down` clears it, and so does "Reset sample data" at the bottom of the page.
+Data is kept in memory. `docker compose down` clears it. So does "Reset sample data" at the bottom of the page, which asks for the organiser PIN. On a laptop that is the `ORGANISER_PIN` line in [local/sam-env.json](local/sam-env.json). The values in that file are for a laptop only.
 
 ## Run it through AWS SAM
 
@@ -66,13 +70,15 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-There are 99 tests. They run against a real DynamoDB Local, in a separate table, and take about two minutes.
+There are 142 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
 
 - [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
 - [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
 - [tests/test_more.py](tests/test_more.py): imitated DynamoDB conflicts, bad input, the API routes, and twelve people acting at once while shelters keep changing their needs.
+- [tests/test_sign_in.py](tests/test_sign_in.py): tokens that are forged, edited or out of date, every changing route refusing people who are not signed in or have the wrong role, lock-outs, sign-up and the organiser.
+- [tests/test_roads_and_history.py](tests/test_roads_and_history.py): road distances, a board that reads no more records at the end of the night than at the start, and the full recount.
 
-After every step, the tests check the raw records against the rules: nothing lost, one run per bundle on the road, and each shelter's count adding up.
+After every step, the tests check the raw records against the rules: nothing lost, one run per bundle on the road, each shelter's count adding up, and the full recount agreeing with the board.
 
 ## How a claim works
 
@@ -93,7 +99,7 @@ If a shelter needs fewer than a bundle holds, the volunteer claims only that man
 1. The shelter lowers its total. "Still needed" may go below zero, which means too much is on the way.
 2. Runs heading there are flagged until the excess is covered. Volunteers who have not picked up yet are flagged first, then the newest.
 3. The flag is worked out from the records on every read and never stored, so it cannot be out of date. If the shelter raises its total again, the flag is gone.
-4. The volunteer sees what changed and where the spare items can go: a shelter that can take all of them if there is one (the nearest), otherwise the one that can take the most.
+4. The volunteer sees what changed and where the spare items can go: a shelter that can take all of them if there is one (the nearest by road), otherwise the one that can take the most.
 5. Only the spare part moves. If a shelter now wants 7 and 10 are coming, 3 are sent elsewhere and it still gets 7. A load that is split becomes two runs, in one transaction.
 6. The page sends the amount the volunteer saw. If either shelter changed again before the tap, the move is refused and the screen shows the new suggestion.
 7. Every run has a version number, so a reroute and a delivery at the same moment cannot both go through.
@@ -107,6 +113,7 @@ If a shelter needs fewer than a bundle holds, the volunteer claims only that man
 | The same tap arrives twice on a weak network | Each tap has a request ID. The repeat gets the first answer back and changes nothing. |
 | A volunteer taps Claim again on a bundle they already hold | Nothing changes, and the page shows their run. |
 | A claim is never picked up | After 45 minutes it is released the next time anyone opens the board or needs that bundle. |
+| Someone claims a bundle that was delivered a moment ago | Refused with "already delivered", and offered the next best bundle. |
 | A shelter lowers its need at the moment someone claims for it | Either the claim is refused because nothing is needed, or it goes through and is flagged at once. Never a silent extra. |
 | A shelter lowers its need while several loads are coming | Only as many loads as are spare are flagged, starting with volunteers who have not set off. |
 | No other shelter wants the spare items | The volunteer is told so, and can hand over what the shelter will take or bring the items back. |
@@ -116,14 +123,46 @@ If a shelter needs fewer than a bundle holds, the volunteer claims only that man
 | A shelter lowers its need at the moment of delivery | The delivery always counts. The shelter's change is refused if it is now below what arrived. |
 | A shelter takes fewer than the volunteer brought | The rest stays "on the road" as leftovers with that volunteer. They can go on to another shelter or back to the collection point. They are not shown as stock until they are really back. |
 | Someone acts on a screen that is out of date | Refused with "this run changed", and the screen refreshes. |
-| Another volunteer tries to act on your run | Refused. |
+| Another volunteer tries to act on your run | Refused. Who you are comes from your sign-in, so writing someone else's name in the request changes nothing. |
+| Someone tries PIN after PIN | After five wrong PINs the account is locked for five minutes, even for the right PIN. |
+| Two people sign up with the same name at the same moment | One gets the name. The other is asked to add an initial. |
+| Someone keeps using a sign-in from before a reset | Refused, and the page asks them to sign in again. |
 | Real DynamoDB cancels a write because two transactions collided | Read again and retry for up to 8 seconds, then say the board is busy. Nothing is half-written. |
+
+## Who can do what
+
+The board is public. Every change needs a sign-in, and the API works out who you are from a signed token, never from a name written in the request.
+
+| Who | Signs in with | Can |
+|---|---|---|
+| Volunteer | Their name, and a PIN they chose when signing up | Claim, pick up, reroute, deliver and cancel their own runs |
+| Shelter contact | The shelter and its PIN | Change that shelter's needs |
+| Coordinator | The collection point and its PIN | Add donations at that point, and run the full recount |
+| Organiser | The organiser PIN, set when the app is started or deployed | Reset the sample data (demo mode only), and run the full recount |
+
+- A PIN is kept only as a salted PBKDF2-SHA256 hash, 200,000 rounds.
+- Five wrong PINs in a row lock that account for five minutes, so a short PIN cannot simply be tried until one fits. A wrong PIN and an unknown name get the same answer.
+- Signing in gives a token that lasts 12 hours. It is signed with HMAC-SHA256, using a secret only the Lambda functions have. It is also tied to the account, so it stops working when the account is removed or its PIN changes. A reset signs everyone out.
+- The page keeps the token for that browser tab only, and forgets the PIN as soon as it has been sent.
+- New volunteers sign up on the My run screen. If the organiser sets a join code, they need that too.
+
+The code is in [backend/auth.py](backend/auth.py) and uses only Python's standard library.
 
 ## The rule that proves it
 
 > Items donated = items in stock + items on the road + items delivered
 
-The board shows this sum live. The two sides come from different records: donations are written once and never edited, while bundles change with every action. If they ever disagree, the board says so.
+The board shows this sum live. Its three parts come from different records: a running total that only donations add to, the bundles that are live right now, and each shelter's count of what it has received. If they ever disagree, the board says so. If records are moving at that instant, it counts again first, so it never raises a false alarm.
+
+Finished runs and delivered bundles move to a history part of the table, in the same transaction that finishes them. So the board reads only what is live, and costs the same at the end of a long night as at the start. A test checks this: the board reads exactly as many records after 50 deliveries as after 10.
+
+"Recount every record" on the collection point screen is the slow check, done only when someone asks. It adds up every donation and every bundle since the first, history included, and compares the result with the board.
+
+## Distances
+
+Distances between the sample places are driving distances. [local/roads.py](local/roads.py) measured them once with [OSRM](https://project-osrm.org/) on OpenStreetMap data and saved them in [backend/roads.json](backend/roads.json). Nothing is looked up while the app runs.
+
+In the sample city a road is between 1.15 and 2.06 times the straight line, so the nearest shelter on the map is not always the nearest to drive to. Suggestions use the road figure. For a place with no measured distance, the app falls back to a straight line and says "in a straight line".
 
 ## Where AWS fits
 
@@ -139,20 +178,38 @@ On a laptop, `sam local start-api` runs the same functions in Lambda's own conta
 
 **This has not been deployed.** The template passes `sam validate --lint`, builds with `sam build`, and runs with `sam local start-api`. To deploy, with your own AWS account and SAM CLI installed:
 
-1. `sam build`, then `sam deploy --guided`. Set `DemoMode` to `true` if you want the sample data.
+1. `sam build`, then `sam deploy --guided`. It asks for:
+   - `SessionSecret`: a long random string, 32 characters or more, that signs the sign-in tokens. Do not reuse the one in `local/sam-env.json`.
+   - `OrganiserPin`: 8 characters or more.
+   - `JoinCode`: optional. If set, new volunteers must type it to sign up.
+   - `DemoMode`: `true` if you want the sample night. The page then shows the sample PIN.
 2. Put the `ApiUrl` it prints into `frontend/config.js`.
 3. Upload the contents of the `frontend` folder to Amplify Hosting.
 4. Deploy again with `WebOrigin` set to the Amplify address.
-5. Run `sam delete` when you no longer need it.
+5. In demo mode, press "Reset sample data" and type the organiser PIN to load the sample night.
+6. Run the check described under Known limits.
+7. Run `sam delete` when you no longer need it.
 
-There is no screen for adding shelters, collection points or volunteers, so a stack without `DemoMode` starts empty.
+A stack without `DemoMode` starts with no shelters and no collection points. Volunteers can sign up, but there is no screen yet for adding places.
 
 ## Known limits
 
-- **No login.** People pick their name from a list, so anyone can act as anyone. A real drive would need sign-in first.
-- In demo mode, anyone with the address can reset the data.
+- **It has not run on real AWS yet.** DynamoDB Local never cancels a transaction because two of them collided, and real DynamoDB does. Our retry test imitates those conflicts, so the retry has not been seen against the real thing. [local/aws_check.py](local/aws_check.py) is ready for that: with AWS credentials it makes its own table, runs the claim races, prints how many real conflicts were retried, and deletes the table.
+
+  ```powershell
+  .\.venv\Scripts\python local\aws_check.py --region ap-south-1
+  ```
+
+- **Sign-in is our own, not Amazon Cognito.** It is short enough to read in one sitting, but a real drive should use a managed service. The signing secret is a stack parameter, not a Secrets Manager secret. There is no screen to change or recover a PIN. Someone who knows a volunteer's name can keep them locked out, five minutes at a time, by typing wrong PINs.
+- **No screen for adding shelters or collection points**, or for giving them PINs. They come from the sample data.
+- Road distances exist only for places that have been measured. They are distances, not travel times, and know nothing about traffic.
 - Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
 - When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.
-- Distances are straight lines, not roads.
-- DynamoDB Local does not raise the transaction conflicts that real DynamoDB does. Our retry test imitates them, so retrying has not been seen against real AWS.
-- The board reads every record each time. That is fine for one city's drive, but a much larger one would need paging.
+- The board reads every live record on each refresh, and the page refreshes every 4 seconds. That suits one city's night. A much larger drive would need paging or pushed updates.
+
+## Credits
+
+Data and tools from other people:
+
+- The road distances in `backend/roads.json` were computed by the public [OSRM](https://project-osrm.org/) demo server (OSRM is under the BSD 2-Clause licence) from map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the Open Database Licence.
+- Tools this runs on, none of them copied into this repository: boto3 and AWS SAM CLI (Apache 2.0), DynamoDB Local (AWS's DynamoDB Local licence agreement), pytest and PyYAML (MIT), cfn-lint (MIT-0).
