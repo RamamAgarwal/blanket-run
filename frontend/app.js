@@ -1,17 +1,23 @@
 "use strict";
 
 /* Blanket Run, the web page. No build step and no libraries.
-   It asks the API for the board every few seconds and draws one of four screens
-   from it. All rules live in the API; this page only explains them. The board is
-   public. To change anything you sign in, and the API checks the token you get. */
+   It asks the API for the board every few seconds and draws one screen from it.
+   All rules live in the API; this page only explains them. The board is public.
+   To change anything you sign in, and the API checks the token you get.
+
+   A tab is signed in as one profile at a time: a volunteer, a shelter or a
+   collection point. It shows that profile's dashboard and has no way into the
+   other two. The API refuses them as well, so this is not only for show. */
 
 const REFRESH_MS = 4000;
-const SCREENS = { board: "Board", run: "My run", shelter: "Shelter", point: "Collection point" };
+// One dashboard for each kind of profile. The key is also the name the sign-in is kept under.
+const DASHBOARDS = { run: "My run", shelter: "My shelter", point: "My collection point" };
+const SCREENS = { board: "Board", signin: "Sign in", ...DASHBOARDS };
 
 const state = {
   board: null,
   screen: "board",
-  // Who you are signed in as on each screen: {id, name, token}, or null.
+  // Who this tab is signed in as: {id, name, token} under one of the three keys, the rest null.
   me: { run: recall("run"), shelter: recall("shelter"), point: recall("point"), organiser: null },
   form: {}, // what you have typed or chosen, kept while the page redraws
   notice: null,
@@ -52,6 +58,33 @@ function remember(key, who) {
     if (who) sessionStorage.setItem("blanket-run-who-" + key, JSON.stringify(who));
     else sessionStorage.removeItem("blanket-run-who-" + key);
   } catch { /* private mode */ }
+}
+
+/** Which profile this tab is signed in as: "run", "shelter", "point", or null. */
+const profile = () => Object.keys(DASHBOARDS).find((key) => state.me[key]) ?? null;
+
+/** The screen this tab may show when `wanted` is asked for. */
+function allowed(wanted) {
+  if (!SCREENS[wanted] || wanted === "board") return "board";
+  const mine = profile();
+  if (mine) return mine; // signed in: your own dashboard, whatever was asked for
+  if (DASHBOARDS[wanted]) state.form.as = wanted; // signed out: a dashboard's address leads to its sign-in form
+  return "signin";
+}
+
+/** Move to a screen from code rather than from a link. A message on show stays on show. */
+function go(wanted) {
+  state.screen = allowed(wanted);
+  history.replaceState(null, "", "#" + state.screen);
+  draw();
+  scrollTo(0, 0);
+}
+
+/** Forget this tab's sign-in and show the form for the same kind of profile. */
+function signOut(key) {
+  remember(key, null);
+  state.form.as = key;
+  if (state.screen !== "board") go("signin");
 }
 
 const byId = (list, id) => list.find((x) => x.sk === id);
@@ -157,7 +190,9 @@ async function act(path, body, as) {
   }
   state.busy = false;
   if (result?.status === 401) {
-    remember(as, null); // the sign-in ran out, or was never good
+    // The sign-in ran out, or was never good.
+    if (DASHBOARDS[as]) signOut(as);
+    else remember(as, null);
     state.notice = { kind: "no", text: "Your sign-in has run out. Please sign in again." };
   } else {
     state.notice = result
@@ -193,13 +228,15 @@ async function signIn(key, path, body) {
   } else {
     state.notice = { kind: "no", text: result?.message ? sentence(result.message) : "We could not reach the board. Check your connection and try again." };
   }
-  draw();
+  if (DASHBOARDS[key] && state.me[key]) go(key); // straight to your own dashboard
+  else draw();
   return result;
 }
 
 // ------------------------------------------------------------------ drawing
 
 function draw() {
+  state.screen = allowed(state.screen); // in case the sign-in changed since the screen was opened
   drawNav();
   drawMain();
   drawAlerts();
@@ -211,7 +248,8 @@ function drawMain() {
     return;
   }
   const focused = document.activeElement?.id;
-  main().replaceChildren(...{ board: boardScreen, run: runScreen, shelter: shelterScreen, point: pointScreen }[state.screen]().filter(Boolean));
+  const screens = { board: boardScreen, signin: signInScreen, run: runScreen, shelter: shelterScreen, point: pointScreen };
+  main().replaceChildren(...screens[state.screen]().filter(Boolean));
   if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
   drawFoot();
 }
@@ -236,10 +274,12 @@ function showRun(id) {
 }
 
 function drawNav() {
+  // The board, and then either your own dashboard or the way to sign in. Never the other profiles' dashboards.
+  const shown = ["board", profile() ?? "signin"];
   document.getElementById("nav").replaceChildren(
-    ...Object.entries(SCREENS).map(([id, name]) =>
+    ...shown.map((id) =>
       h("a", { href: "#" + id, "aria-current": state.screen === id ? "page" : null },
-        h("span", name, id === "run" && myFlagged().length > 0 && h("span.dot", { role: "img", "aria-label": "needs your attention" })))),
+        h("span", SCREENS[id], id === "run" && myFlagged().length > 0 && h("span.dot", { role: "img", "aria-label": "needs your attention" })))),
   );
   document.title = (myFlagged().length ? "(!) " : "") + SCREENS[state.screen] + " · Blanket Run";
 }
@@ -287,8 +327,9 @@ function drawFoot() {
     if (!who?.ok) return;
     state.confirmReset = false;
     state.form = {};
-    await act("/demo/reset", {}, "organiser");
+    const done = await act("/demo/reset", {}, "organiser");
     remember("organiser", null);
+    if (done?.ok && profile()) signOut(profile()); // a reset signs everybody out, this tab included
   };
   foot.replaceChildren(...[
     h("p.quiet", "Demo with made-up people and places."),
@@ -323,7 +364,39 @@ function textBox(id, label, extra = {}) {
       oninput: (e) => { state.form[id] = e.target.value; }, ...extra }));
 }
 
-/** The sign-in form for one screen. With `places` you choose from a list; without, you type your name. */
+/** The one way in. You choose which kind of profile you are, and get that profile's form. */
+function signInScreen() {
+  const { shelters, points } = state.board;
+  const as = DASHBOARDS[state.form.as] ? state.form.as : "run";
+  const kinds = { run: "Volunteer", shelter: "Shelter", point: "Collection point" };
+  const forms = {
+    run: () => signInForm("run", {
+      title: "Who is carrying?", canJoin: true,
+      lead: "Sign in to claim a bundle. Your PIN means nobody else can claim, deliver or cancel in your name.",
+    }),
+    shelter: () => signInForm("shelter", {
+      title: "Which shelter are you?", placeLabel: "Your shelter",
+      places: shelters.map((x) => [x.sk, `${x.name}, ${x.area}`]),
+      lead: "Sign in to say what you need. Only your shelter can change its own numbers.",
+    }),
+    point: () => signInForm("point", {
+      title: "Which collection point are you?", placeLabel: "Your collection point",
+      places: points.map((x) => [x.sk, `${x.name}, ${x.area}`]),
+      lead: "Sign in to add donations. Only your collection point can add to its own stock.",
+    }),
+  };
+  return [
+    h("div.panel",
+      h("h1", "Sign in"),
+      h("p", "Volunteers, shelters and collection points each have their own dashboard. You see only yours."),
+      h("div.row", { role: "group", "aria-label": "Who are you?" },
+        Object.entries(kinds).map(([key, name]) =>
+          button(name, () => { state.form.as = key; state.notice = null; draw(); }, "", { id: "as-" + key, "aria-pressed": String(key === as) })))),
+    forms[as](),
+  ];
+}
+
+/** The sign-in form for one kind of profile. With `places` you choose from a list; without, you type your name. */
 function signInForm(key, { title, lead, places, placeLabel, canJoin }) {
   const { demo, join_code_needed: needsCode } = state.board;
   const joining = canJoin && state.form["joining-" + key];
@@ -337,8 +410,8 @@ function signInForm(key, { title, lead, places, placeLabel, canJoin }) {
       : signIn(key, "/login", { name, pin });
   };
   const onkeydown = (e) => { if (e.key === "Enter") go(); };
-  return h("div.panel.signin",
-    h("h1", title),
+  return h("section.panel.signin",
+    h("h2", title),
     h("p", lead),
     places
       ? chooser("place-" + key, placeLabel, places, place, (v) => { state.form["place-" + key] = v; drawMain(); })
@@ -356,7 +429,7 @@ function signInForm(key, { title, lead, places, placeLabel, canJoin }) {
 }
 
 const signedIn = (key) => h("p.quiet", `Signed in as ${state.me[key].name}. `,
-  button("Sign out", () => { remember(key, null); state.notice = null; draw(); }, "plain", { id: "signout-" + key }));
+  button("Sign out", () => { state.notice = null; signOut(key); draw(); }, "plain", { id: "signout-" + key }));
 
 /** A whole-number box with minus and plus. Redraws so hints beside it stay right. */
 function numberBox(id, label, fallback, { min, max, step = 1 }) {
@@ -396,9 +469,11 @@ function boardScreen() {
       h("h1", "Warm things, carried to where they are needed tonight"),
       h("p", "Donated blankets and jackets wait at collection points. Shelters say what they need. Volunteers claim a bundle and carry it over."),
       h("div.roles",
-        h("a", { href: "#run" }, h("b", "I can carry a bundle"), h("span.quiet", "Claim one and take it to a shelter")),
-        h("a", { href: "#shelter" }, h("b", "I run a shelter"), h("span.quiet", "Say what you need, or change it")),
-        h("a", { href: "#point" }, h("b", "I have donations"), h("span.quiet", "Add them at a collection point")))),
+        [["run", "I can carry a bundle", "Claim one and take it to a shelter"],
+         ["shelter", "I run a shelter", "Say what you need, or change it"],
+         ["point", "I have donations", "Add them at a collection point"]]
+          .filter(([key]) => !profile() || key === profile()) // signed in: only your own way in
+          .map(([key, title, what]) => h("a", { href: "#" + key }, h("b", title), h("span.quiet", what))))),
     stockSum(),
     h("div.columns.three",
       h("section.panel", h("h2", "Ready to collect"),
@@ -492,12 +567,6 @@ async function claim(bundle_id, shelter_id, quantity) {
 
 function runScreen() {
   const me = state.me.run;
-  if (!me) {
-    return [signInForm("run", {
-      title: "Who is carrying?", canJoin: true,
-      lead: "Sign in to claim a bundle. Your PIN means nobody else can claim, deliver or cancel in your name.",
-    })];
-  }
   const runs = myRuns();
   return [
     h("div.panel",
@@ -638,18 +707,15 @@ function changeOfPlan(r, to, send) {
             : keep ? `You can still go: hand over ${keep} and bring the rest back.` : "You can give up this claim.")));
 }
 
+/** For a sign-in whose shelter or collection point is no longer on the board. */
+const gone = (key) => h("div.panel", h("h1", "This place is no longer on the board"), signedIn(key));
+
 // ----------------------------------------------------------- screen: Shelter
 
 function shelterScreen() {
-  const { shelters, needs, catalogue } = state.board;
-  const s = state.me.shelter && shelter(state.me.shelter.id);
-  if (!s) {
-    return [signInForm("shelter", {
-      title: "Which shelter are you?", placeLabel: "Your shelter",
-      places: shelters.map((x) => [x.sk, `${x.name}, ${x.area}`]),
-      lead: "Sign in to say what you need. Only your shelter can change its own numbers.",
-    })];
-  }
+  const { needs, catalogue } = state.board;
+  const s = shelter(state.me.shelter.id);
+  if (!s) return [gone("shelter")];
   const heading = h("div.panel",
     h("h1", s.name),
     signedIn("shelter"),
@@ -703,15 +769,9 @@ function needEditor(n, save) {
 // -------------------------------------------------- screen: Collection point
 
 function pointScreen() {
-  const { points, catalogue, bundle_size: five, max_donation: most, runs } = state.board;
-  const p = state.me.point && point(state.me.point.id);
-  if (!p) {
-    return [signInForm("point", {
-      title: "Which collection point are you?", placeLabel: "Your collection point",
-      places: points.map((x) => [x.sk, `${x.name}, ${x.area}`]),
-      lead: "Sign in to add donations. Only your collection point can add to its own stock.",
-    })];
-  }
+  const { catalogue, bundle_size: five, max_donation: most, runs } = state.board;
+  const p = point(state.me.point.id);
+  if (!p) return [gone("point")];
   const heading = h("div.panel", h("h1", p.name), signedIn("point"));
 
   const kinds = Object.entries(catalogue).flatMap(([item, c]) => c.sizes.map((size) => `${item}|${size}`));
@@ -768,11 +828,17 @@ function pointScreen() {
 function openScreen() {
   const wanted = location.hash.slice(1);
   if (wanted === "main") return; // the skip link
-  state.screen = SCREENS[wanted] ? wanted : "board";
+  state.screen = allowed(wanted);
   state.notice = null;
+  if (profile() && DASHBOARDS[wanted] && wanted !== state.screen) {
+    state.notice = { kind: "no", text: `You are signed in as ${state.me[profile()].name}. Sign out first to use another profile.` };
+  }
+  if (wanted && wanted !== state.screen) history.replaceState(null, "", "#" + state.screen);
   draw();
   scrollTo(0, 0);
 }
+// A tab from before profiles were kept apart may hold more than one sign-in. Keep the first.
+Object.keys(DASHBOARDS).filter((key) => state.me[key]).slice(1).forEach((key) => remember(key, null));
 addEventListener("hashchange", openScreen);
 addEventListener("scroll", () => { if (state.board) drawAlerts(); }, { passive: true });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

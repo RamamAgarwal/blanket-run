@@ -6,12 +6,14 @@ It is for one moment: a volunteer with a scooter at 9 PM on a cold night, choosi
 
 Built for [Winter Hacks](https://www.wemakedevs.org/aws/winter) by WeMakeDevs with AWS Builder Center.
 
-| Screen | Who uses it | What they do |
+| Screen | Who sees it | What they do |
 |---|---|---|
 | Board | Everyone, no sign-in | See stock, needs, who is carrying what, and the stock sum |
-| My run | Volunteer, with their name and PIN | Claim a bundle or part of one, pick it up, accept a change of plan, deliver, deal with leftovers |
-| Shelter | Shelter contact, with the shelter's PIN | Raise or lower what they need |
-| Collection point | Coordinator, with the point's PIN | Add donations, which are split into bundles of 5, and recount every record |
+| My run | A volunteer, signed in with their name and PIN | Claim a bundle or part of one, pick it up, accept a change of plan, deliver, deal with leftovers |
+| My shelter | A shelter contact, signed in with the shelter's PIN | Raise or lower what they need |
+| My collection point | A coordinator, signed in with the point's PIN | Add donations, which are packed into bundles of 5, and recount every record |
+
+A browser tab is signed in as one profile at a time. It shows the board and that profile's own dashboard. The other two dashboards are not in its menu, and their addresses lead back to its own.
 
 ## Run it on Windows
 
@@ -31,11 +33,11 @@ docker compose up -d
 .\.venv\Scripts\python local\server.py
 ```
 
-Open http://localhost:8080. The board needs no sign-in. The other screens ask for one:
+Open http://localhost:8080. The board needs no sign-in. For anything else, choose Sign in and say whether you are a volunteer, a shelter or a collection point:
 
 - The sample night has eight volunteers, five shelters and four collection points. Every sample account has the PIN `2026`, and in demo mode the sign-in form says so.
 - You can also sign up as a new volunteer with your own name and PIN.
-- To be two volunteers at once, open two tabs and sign in as a different person in each.
+- To be two people at once, such as a volunteer and a shelter, open two tabs and sign in as a different one in each.
 
 To open it from a phone on the same Wi-Fi, start the server with `--host 0.0.0.0` and go to `http://<laptop address>:8080`. Windows may ask to allow it through the firewall. Anyone on that Wi-Fi can then see the board, and changing anything still needs a PIN. On a laptop the page is plain HTTP, so only do this on Wi-Fi you trust.
 
@@ -172,7 +174,8 @@ The board is public. Every change needs a sign-in, and the API works out who you
 - Five wrong PINs in a row lock that account for five minutes, so a short PIN cannot simply be tried until one fits. A wrong PIN and an unknown name get the same answer.
 - Signing in gives a token that lasts 12 hours. It is signed with HMAC-SHA256, using a secret only the Lambda functions have. It is also tied to the account, so it stops working when the account is removed or its PIN changes. A reset signs everyone out.
 - The page keeps the token for that browser tab only, and forgets the PIN as soon as it has been sent.
-- New volunteers sign up on the My run screen. If the organiser sets a join code, they need that too.
+- New volunteers sign up on the Sign in screen. If the organiser sets a join code, they need that too.
+- One sign-in opens one dashboard. A volunteer's token cannot change a shelter's needs or add donations, a shelter's token cannot claim or add donations, and so on: the API answers 403, whatever the page shows.
 
 The code is in [backend/auth.py](backend/auth.py) and uses only Python's standard library.
 
@@ -184,7 +187,7 @@ The board shows this sum live. Its three parts come from different records: a ru
 
 Finished runs and delivered bundles move to a history part of the table, in the same transaction that finishes them. So the board reads only what is live, and costs the same at the end of a long night as at the start. A test checks this: the board reads exactly as many records after 50 deliveries as after 10.
 
-"Recount every record" on the collection point screen is the slow check, done only when someone asks. It adds up every donation and every bundle since the first, history included, and compares the result with the board.
+"Recount every record" on a collection point's dashboard is the slow check, done only when someone asks. It adds up every donation and every bundle since the first, history included, and compares the result with the board.
 
 ## Distances
 
@@ -212,7 +215,7 @@ On a laptop, `sam local start-api` runs the same functions in Lambda's own conta
    - `JoinCode`: optional. If set, new volunteers must type it to sign up.
    - `DemoMode`: `true` if you want the sample night. The page then shows the sample PIN.
 2. Put the `ApiUrl` it prints into `frontend/config.js`.
-3. Upload the contents of the `frontend` folder to Amplify Hosting.
+3. Upload the contents of the `frontend` folder to Amplify Hosting. The page is plain files: there is no `package.json` and nothing to build. If you connect the repository instead of uploading, set the root directory to `frontend` and leave the install and build commands empty.
 4. Deploy again with `WebOrigin` set to the Amplify address.
 5. In demo mode, press "Reset sample data" and type the organiser PIN to load the sample night.
 6. Run the check described under Known limits.

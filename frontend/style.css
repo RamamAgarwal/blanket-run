@@ -71,7 +71,7 @@ main { padding-top: 1.75rem; display: grid; gap: 2rem; }
 #foot { padding-top: 3rem; display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; align-items: center; }
 
 nav {
-  position: fixed; inset: auto 0 0 0; z-index: 5; display: grid; grid-template-columns: repeat(4, 1fr);
+  position: fixed; inset: auto 0 0 0; z-index: 5; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
   background: var(--sheet); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom);
 }
 nav a {
@@ -88,6 +88,7 @@ button {
 }
 button.main { background: var(--act); border-color: var(--act); color: var(--act-ink); }
 button.plain { border-color: transparent; padding-inline: .4rem; text-decoration: underline; font-weight: 400; }
+button[aria-pressed="true"] { background: var(--ink); color: var(--sheet); }
 button:disabled { opacity: .5; cursor: default; }
 select, input { border: 1px solid var(--soft); background: var(--sheet); padding: .4rem .6rem; max-width: 100%; }
 input[type=number] { width: 5.5rem; text-align: center; }

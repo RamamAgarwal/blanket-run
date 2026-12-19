@@ -40,11 +40,14 @@ ROUTES = template.routes()
 
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 30  # seconds a connection may sit silent before it is closed
 
-    # With --public, one answer to "GET /board" is shared by everyone who asks within
-    # this many seconds, so a crowd of open pages costs no more than one. Any change
-    # throws the shared answer away, so nobody waits to see what they just did.
+    # The next three are switched on only by --public. On a laptop they stay off, so
+    # the server there behaves as it always has.
+    timeout = None  # seconds a connection may sit silent before it is closed
+    max_body = None  # the most bytes one request may carry
+    # One answer to "GET /board" is shared by everyone who asks within this many
+    # seconds, so a crowd of open pages costs no more than one. Any change throws the
+    # shared answer away, so nobody waits to see what they just did.
     share_board_for = 0
     board_lock = threading.Lock()
     board = (0.0, None, None)  # (when it was worked out, the last change it includes, the answer)
@@ -61,7 +64,7 @@ class Web(BaseHTTPRequestHandler):
             length = int(self.headers.get("content-length") or 0)
         except ValueError:
             length = -1
-        if not 0 <= length <= MAX_BODY:
+        if length < 0 or (Web.max_body is not None and length > Web.max_body):
             self.close_connection = True
             return self._send(413, "text/plain", b"Request too large")
         body = self.rfile.read(length).decode("utf-8", "replace")
@@ -166,7 +169,7 @@ if __name__ == "__main__":
         problem = not_fit_for_the_internet()
         if problem:
             sys.exit("Not starting with --public. " + problem)
-        Web.share_board_for = 2
+        Web.timeout, Web.max_body, Web.share_board_for = 30, MAX_BODY, 2
     prepare(patience=300 if chosen.public else 30)  # a small shared machine starts DynamoDB Local slowly
     if chosen.prepare_only:
         print("The table and sample data are ready.")
