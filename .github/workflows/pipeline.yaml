@@ -1,0 +1,170 @@
+name: Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  SAM_TEMPLATE: template.yaml
+  TESTING_STACK_NAME: blanket-run-dev
+  TESTING_PIPELINE_EXECUTION_ROLE: arn:aws:iam::245079425452:role/aws-sam-cli-managed-dev-pipel-PipelineExecutionRole-y5Q3JY3WW8FX
+  TESTING_CLOUDFORMATION_EXECUTION_ROLE: arn:aws:iam::245079425452:role/aws-sam-cli-managed-dev-p-CloudFormationExecutionRo-oL6OHy5KSalK
+  TESTING_ARTIFACTS_BUCKET: aws-sam-cli-managed-dev-pipeline-r-artifactsbucket-jdp9oemrkn1q
+  # If there are functions with "Image" PackageType in your template,
+  # uncomment the line below and add "--image-repository ${TESTING_IMAGE_REPOSITORY}" to
+  # testing "sam package" and "sam deploy" commands.
+  # TESTING_IMAGE_REPOSITORY = '0123456789.dkr.ecr.region.amazonaws.com/repository-name'
+  TESTING_REGION: ap-south-1
+  PROD_STACK_NAME: blanket-run
+  PROD_PIPELINE_EXECUTION_ROLE: arn:aws:iam::245079425452:role/aws-sam-cli-managed-prod-pipe-PipelineExecutionRole-zp4txKrxd1MB
+  PROD_CLOUDFORMATION_EXECUTION_ROLE: arn:aws:iam::245079425452:role/aws-sam-cli-managed-prod--CloudFormationExecutionRo-ehVjUiKwCCkj
+  PROD_ARTIFACTS_BUCKET: aws-sam-cli-managed-prod-pipeline--artifactsbucket-iqhnwptglvqz
+  # If there are functions with "Image" PackageType in your template,
+  # uncomment the line below and add "--image-repository ${PROD_IMAGE_REPOSITORY}" to
+  # prod "sam package" and "sam deploy" commands.
+  # PROD_IMAGE_REPOSITORY = '0123456789.dkr.ecr.region.amazonaws.com/repository-name'
+  PROD_REGION: ap-south-1
+
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  test:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - run: |
+          # trigger the tests here
+
+  build-and-package:
+    if: github.ref == 'refs/heads/main'
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Build resources
+        run: sam build --template ${SAM_TEMPLATE} --use-container
+
+      - name: Assume the testing pipeline user role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.TESTING_REGION }}
+          role-to-assume: ${{ env.TESTING_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: testing-packaging
+          role-duration-seconds: 3600
+          role-skip-session-tagging: true
+
+      - name: Upload artifacts to testing artifact buckets
+        run: |
+          sam package \
+            --s3-bucket ${TESTING_ARTIFACTS_BUCKET} \
+            --region ${TESTING_REGION} \
+            --output-template-file packaged-testing.yaml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaged-testing.yaml
+          path: packaged-testing.yaml
+
+      - name: Assume the prod pipeline user role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.PROD_REGION }}
+          role-to-assume: ${{ env.PROD_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: prod-packaging
+          role-duration-seconds: 3600
+          role-skip-session-tagging: true
+
+      - name: Upload artifacts to production artifact buckets
+        run: |
+          sam package \
+            --s3-bucket ${PROD_ARTIFACTS_BUCKET} \
+            --region ${PROD_REGION} \
+            --output-template-file packaged-prod.yaml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaged-prod.yaml
+          path: packaged-prod.yaml
+
+  deploy-testing:
+    if: github.ref == 'refs/heads/main'
+    needs: [build-and-package]
+    runs-on: ubuntu-latest
+    env:
+      SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+      ORGANISER_PIN: ${{ secrets.ORGANISER_PIN }}
+      JOIN_CODE: ${{ secrets.JOIN_CODE }}
+      WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+
+    steps:
+      - uses: actions/checkout@v3
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaged-testing.yaml
+
+      - name: Assume the testing pipeline user role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.TESTING_REGION }}
+          role-to-assume: ${{ env.TESTING_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: testing-deployment
+          role-duration-seconds: 3600
+          role-skip-session-tagging: true
+
+      - name: Deploy to testing account
+        run: |
+          sam deploy --stack-name ${TESTING_STACK_NAME} --template packaged-testing.yaml --capabilities CAPABILITY_IAM --region ${TESTING_REGION} --s3-bucket ${TESTING_ARTIFACTS_BUCKET} --no-fail-on-empty-changeset --role-arn ${TESTING_CLOUDFORMATION_EXECUTION_ROLE} --parameter-overrides "ParameterKey=DemoMode,ParameterValue=true" "ParameterKey=SessionSecret,ParameterValue=${SESSION_SECRET}" "ParameterKey=OrganiserPin,ParameterValue=${ORGANISER_PIN}" "ParameterKey=JoinCode,ParameterValue=${JOIN_CODE}" "ParameterKey=WebOrigin,ParameterValue=${WEB_ORIGIN}"
+
+  integration-test:
+    if: github.ref == 'refs/heads/main'
+    needs: [deploy-testing]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - run: |
+          # trigger the integration tests here
+
+  deploy-prod:
+    if: github.ref == 'refs/heads/main'
+    needs: [integration-test]
+    runs-on: ubuntu-latest
+    env:
+      SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+      ORGANISER_PIN: ${{ secrets.ORGANISER_PIN }}
+      JOIN_CODE: ${{ secrets.JOIN_CODE }}
+      WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+
+    # Configure GitHub Action Environment to have a manual approval step before deployment to production
+    # https://docs.github.com/en/actions/reference/environments
+    # environment: <configured-environment>
+    steps:
+      - uses: actions/checkout@v3
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaged-prod.yaml
+
+      - name: Assume the prod pipeline user role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.PROD_REGION }}
+          role-to-assume: ${{ env.PROD_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: prod-deployment
+          role-duration-seconds: 3600
+          role-skip-session-tagging: true
+
+      - name: Deploy to production account
+        run: |
+          sam deploy --stack-name ${PROD_STACK_NAME} --template packaged-prod.yaml --capabilities CAPABILITY_IAM --region ${PROD_REGION} --s3-bucket ${PROD_ARTIFACTS_BUCKET} --no-fail-on-empty-changeset --role-arn ${PROD_CLOUDFORMATION_EXECUTION_ROLE} --parameter-overrides "ParameterKey=DemoMode,ParameterValue=true" "ParameterKey=SessionSecret,ParameterValue=${SESSION_SECRET}" "ParameterKey=OrganiserPin,ParameterValue=${ORGANISER_PIN}" "ParameterKey=JoinCode,ParameterValue=${JOIN_CODE}" "ParameterKey=WebOrigin,ParameterValue=${WEB_ORIGIN}"
