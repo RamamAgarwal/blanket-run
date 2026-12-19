@@ -55,6 +55,7 @@ CARRYING = ON_THE_ROAD + ("returning",)
 TAG_LETTERS = "ACDEFHJKLMNPQRTUVWXY3479"  # no look-alikes such as O/0 or I/1
 ORGANISER = "organiser"
 MAX_WRONG_PINS = 5
+MAX_KEY_BYTES = 1024  # the longest sort key DynamoDB will take
 LOCK_MINUTES = 5
 
 
@@ -81,6 +82,15 @@ def road_or_line(roads, a, b):
     """(km from a to b, True if that is by road). A straight line if we have no road figure."""
     by_road = roads.get(f"{a['sk']}|{b['sk']}")
     return (by_road, True) if by_road is not None else (distance_km(a, b), False)
+
+
+def can_be_a_key(text):
+    """Could a record be kept under this ID? If not, there is nothing to look for,
+    and asking DynamoDB anyway would be an error instead of "not found"."""
+    try:
+        return len(text.encode()) < MAX_KEY_BYTES
+    except UnicodeEncodeError:
+        return False  # not text that can be stored at all
 
 
 def volunteer_account(name):
@@ -144,6 +154,8 @@ class Store:
     # ---------------------------------------------------------------- reading
 
     def _get(self, pk, sk):
+        if not can_be_a_key(sk):
+            return None
         found = self.client.get_item(
             TableName=self.table, Key={"pk": {"S": pk}, "sk": {"S": sk}}, ConsistentRead=True
         ).get("Item")
@@ -181,7 +193,7 @@ class Store:
 
     def _delivered_bundle(self, bundle_id):
         """The newest delivered bundle that carried this tag, if there was one."""
-        if not (isinstance(bundle_id, str) and bundle_id):
+        if not (isinstance(bundle_id, str) and bundle_id and can_be_a_key(bundle_id)):
             return None
         found = self.client.query(
             TableName=self.table,

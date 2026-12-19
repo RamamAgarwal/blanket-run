@@ -185,6 +185,24 @@ def test_wrong_pins_from_many_devices_at_once_are_all_counted(sample):
     assert sample("POST", "/login", {"name": "Zoya", "pin": demo_data.PIN})[0] == 429
 
 
+def test_a_name_or_id_too_long_to_exist_is_refused_like_any_other_wrong_one(call, world):
+    """DynamoDB takes no key over 1024 bytes. Asking for one is "not found", not a crash."""
+    [bundle] = world.stock(5)
+    world.want("home", 5)
+    for long in ("a" * 5000, "\u0939" * 400, "half-a-letter-\ud83d"):
+        assert call("POST", "/login", {"name": long, "pin": "2026"})[0] == 401
+        assert call("POST", "/login", {"account_id": long, "pin": "2026"})[0] == 401
+        for path, body in (
+            ("/runs", {"bundle_id": long, "shelter_id": "home"}),
+            ("/runs", {"bundle_id": bundle, "shelter_id": long}),
+            ("/runs/" + long + "/pickup", {"version": 1}),
+        ):
+            status, no = call("POST", path, {**body, "request_id": tap()}, volunteer("v1"))
+            assert (status, no["error"]) == (404, "NOT_FOUND")
+    assert world.bundle(bundle)["status"] == "available"
+    world.audit()
+
+
 # ------------------------------------------------------------------ signing up
 
 

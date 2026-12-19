@@ -100,7 +100,7 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-There are 143 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
+There are 144 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
 
 - [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
 - [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
