@@ -60,15 +60,26 @@ function remember(key, who) {
   } catch { /* private mode */ }
 }
 
+/** Is `key` one of this table's own entries? An address such as "#__proto__" is not a screen. */
+const has = (table, key) => Object.prototype.hasOwnProperty.call(table, key);
+
+/** A signal that stops a request after `ms`. Older phones have no AbortSignal.timeout. */
+function within(ms) {
+  if (typeof AbortSignal.timeout === "function") return AbortSignal.timeout(ms);
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), ms);
+  return stop.signal;
+}
+
 /** Which profile this tab is signed in as: "run", "shelter", "point", or null. */
 const profile = () => Object.keys(DASHBOARDS).find((key) => state.me[key]) ?? null;
 
 /** The screen this tab may show when `wanted` is asked for. */
 function allowed(wanted) {
-  if (!SCREENS[wanted] || wanted === "board") return "board";
+  if (!has(SCREENS, wanted) || wanted === "board") return "board";
   const mine = profile();
   if (mine) return mine; // signed in: your own dashboard, whatever was asked for
-  if (DASHBOARDS[wanted]) state.form.as = wanted; // signed out: a dashboard's address leads to its sign-in form
+  if (has(DASHBOARDS, wanted)) state.form.as = wanted; // signed out: a dashboard's address leads to its sign-in form
   return "signin";
 }
 
@@ -115,20 +126,39 @@ const how = (byRoad) => (byRoad ? "by road" : "in a straight line");
 
 // ------------------------------------------------------------ talking to the API
 
-let newestRefresh = 0;
 let lastDrawn = "";
+let reading = null; // the board request under way, if there is one
+let readAgain = null; // set when the board was asked for while one was under way: { force }
 
-async function refresh({ force = false } = {}) {
-  const mine = ++newestRefresh;
+/** Fetch the board and draw it. One request at a time: on a slow connection an answer that
+    takes longer than the gap between two refreshes must still be used, not thrown away for
+    the next one. Whoever asks while a request is under way gets a fresh one straight after
+    it, because the answer on its way may be from before what they just did. */
+function refresh({ force = false } = {}) {
+  if (reading) {
+    readAgain = { force: force || readAgain?.force || false };
+    return reading;
+  }
+  reading = (async () => {
+    try {
+      for (let wanted = { force }; wanted; wanted = readAgain) {
+        readAgain = null;
+        await readBoard(wanted.force);
+      }
+    } finally {
+      reading = null;
+    }
+  })();
+  return reading;
+}
+
+async function readBoard(force) {
   try {
-    const answer = await fetch(API_BASE + "/board", { signal: AbortSignal.timeout(12000) });
+    const answer = await fetch(API_BASE + "/board", { signal: within(12000) });
     if (!answer.ok) throw new Error("board " + answer.status);
-    const board = await answer.json();
-    if (mine !== newestRefresh) return; // a newer answer is already on its way
-    state.board = board;
+    state.board = await answer.json();
     state.offline = false;
   } catch {
-    if (mine !== newestRefresh) return;
     state.offline = true;
   }
   drawNav();
@@ -171,11 +201,16 @@ let answeredAt = -Infinity;
 async function act(path, body, as) {
   if (state.busy || performance.now() - answeredAt < STRAY_TAP_MS || !state.me[as]) return null;
   const tap = as + path + JSON.stringify(body);
+  // The ID of a tap that got no answer is used again only while the message saying "tap again"
+  // for that same action is still on show. Without that message the same words mean a new
+  // action (a second donation of the same things, say), which must not be taken for the old one.
+  if (state.notice?.again !== tap) unanswered.clear();
   if (!unanswered.has(tap)) unanswered.set(tap, newRequestId());
   state.busy = true;
   state.notice = null;
   draw();
   let result = null;
+  let busy = null;
   for (let attempt = 0; attempt < 3 && !result; attempt++) {
     if (attempt) await new Promise((done) => setTimeout(done, 700 * attempt));
     try {
@@ -183,12 +218,15 @@ async function act(path, body, as) {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer " + state.me[as].token },
         body: JSON.stringify({ ...body, request_id: unanswered.get(tap) }),
-        signal: AbortSignal.timeout(15000),
+        signal: within(15000),
       });
-      if (answer.status >= 500 || answer.status === 429) continue;
+      if (answer.status >= 500 || answer.status === 429) {
+        busy = await answer.json().catch(() => null); // "the board is very busy, nothing was changed"
+        continue;
+      }
       result = { ok: answer.ok, status: answer.status, ...(await answer.json()) };
       unanswered.delete(tap);
-    } catch { /* no connection: go round again with the same request ID */ }
+    } catch { busy = null; /* no connection: nothing is known, so go round again with the same request ID */ }
   }
   state.busy = false;
   if (result?.status === 401) {
@@ -198,8 +236,9 @@ async function act(path, body, as) {
     state.notice = { kind: "no", text: "Your sign-in has run out. Please sign in again." };
   } else {
     state.notice = result
-      ? { kind: result.ok && result.holds !== false ? "yes" : "no", text: sentence(result.message), offer: result.next_best }
-      : { kind: "no", text: "We could not reach the board, so we do not know if that worked. Tap again: it will not count twice." };
+      ? { kind: result.ok && result.holds !== false && result.holds !== null ? "yes" : "no", text: sentence(result.message), offer: result.next_best }
+      : { kind: "no", again: tap, text: busy?.error === "BUSY" ? sentence(busy.message)
+          : "We could not reach the board, so we do not know if that worked. Tap again: it will not count twice." };
   }
   await refresh({ force: true });
   answeredAt = performance.now();
@@ -218,7 +257,7 @@ async function signIn(key, path, body) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      signal: within(15000),
     });
     result = { ok: answer.ok, ...(await answer.json()) };
   } catch { /* no connection */ }
@@ -228,7 +267,7 @@ async function signIn(key, path, body) {
     state.notice = key === "organiser" ? null : { kind: "yes", text: sentence(result.message) };
     // A place that has just signed up is not on the board this page holds, so fetch it again.
     if (key === "shelter" || key === "point") await refresh();
-    for (const typed of ["name-", "area-", "joining-"]) delete state.form[typed + key];
+    for (const typed of ["name-", "area-", "joining-", "code-"]) delete state.form[typed + key];
   } else {
     state.notice = { kind: "no", text: result?.message ? sentence(result.message) : "We could not reach the board. Check your connection and try again." };
   }
@@ -1147,7 +1186,7 @@ function begin() {
   addEventListener("hashchange", openScreen);
   addEventListener("scroll", () => { if (state.board) drawAlerts(); }, { passive: true });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-  setInterval(() => { if (!document.hidden && !state.busy) refresh(); }, REFRESH_MS);
+  setInterval(() => { if (!document.hidden && !state.busy && !reading) refresh(); }, REFRESH_MS);
   resumeWhere();
   openScreen();
   refresh({ force: true });

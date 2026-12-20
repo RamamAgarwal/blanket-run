@@ -102,14 +102,14 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-There are 154 tests. They run against a real DynamoDB Local, in a separate table, and take three to four minutes.
+There are 173 tests. They run against a real DynamoDB Local, in a separate table, and take about four minutes.
 
 - [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
 - [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
 - [tests/test_more.py](tests/test_more.py): imitated DynamoDB conflicts, bad input, the API routes, and twelve people acting at once while shelters keep changing their needs.
 - [tests/test_sign_in.py](tests/test_sign_in.py): tokens that are forged, edited or out of date, every changing route refusing people who are not signed in or have the wrong role, lock-outs, the organiser, and sign-up for volunteers, shelters and collection points, including a claim race and a change of plan at places that have just signed up.
 - [tests/test_roads_and_history.py](tests/test_roads_and_history.py): road distances, a board that reads no more records at the end of the night than at the start, and the full recount.
-- [tests/test_route.py](tests/test_route.py): runs the 44 JavaScript tests in [tests/route.test.js](tests/route.test.js) for the volunteer's route, described below. They check the order against every possible order in 600 random towns, and cover every kind of run, one-way roads, places with no position, and every answer a browser's location service can give. This needs Node.js 20 or newer and installs nothing. Without Node.js, pytest skips it and says so. On their own: `node --test tests/route.test.js`.
+- [tests/test_route.py](tests/test_route.py): runs the 45 JavaScript tests in [tests/route.test.js](tests/route.test.js) for the volunteer's route, described below. They check the order against every possible order in 600 random towns, and cover every kind of run, one-way roads, places with no position, and every answer a browser's location service can give. This needs Node.js 20 or newer and installs nothing. Without Node.js, pytest skips it and says so. On their own: `node --test tests/route.test.js`.
 
 After every step, the tests check the raw records against the rules: nothing lost, one run per bundle on the road, each shelter's count adding up, and the full recount agreeing with the board.
 
@@ -144,6 +144,7 @@ If a shelter needs fewer than a bundle holds, the volunteer claims only that man
 | Two volunteers tap Claim on one bundle at the same moment | One gets it. The other is told who has it and is offered the next best bundle. Tested with 50 at once. |
 | Two volunteers each want part of the same bundle | One gets their part. The other is offered what was left behind. |
 | The same tap arrives twice on a weak network | Each tap has a request ID. The repeat gets the first answer back and changes nothing. |
+| Both copies of that tap arrive in the same instant | One does the work. The other is told what the first was told, not that the run "changed" under it. |
 | A volunteer taps Claim again on a bundle they already hold | Nothing changes, and the page shows their run. |
 | A claim is never picked up | After 45 minutes it is released the next time anyone opens the board or needs that bundle. |
 | Someone claims a bundle that was delivered a moment ago | Refused with "already delivered", and offered the next best bundle. |
@@ -162,6 +163,10 @@ If a shelter needs fewer than a bundle holds, the volunteer claims only that man
 | Two shelters, or two collection points, sign up with the same name at the same moment | One gets the name. The other is asked to add the street or the part of town. |
 | A shelter or collection point signs up in the middle of the night | It is on the board at once, with a position, so "nearest other shelter" and "next best bundle" include it. |
 | Someone keeps using a sign-in from before a reset | Refused, and the page asks them to sign in again. |
+| The organiser resets the sample night while people are in the middle of a tap | Everyone is signed out first, so nothing new can start. Then the table is wiped until a whole look finds nothing left, and the sign-ins are loaded last. What comes out is one whole sample night. |
+| Two resets are pressed at the same moment | One runs. The other is told a reset is already under way, so the sample night is not loaded twice. |
+| A recount is asked for in the middle of a delivery | A sum that looks wrong is counted again, and believed only when two counts find the same records. A busy moment is reported as busy, not as stock gone missing. |
+| The board answers slowly on a weak signal | The page asks for one board at a time and uses the answer when it comes, however late. It never throws a slow answer away for the next one. |
 | Real DynamoDB cancels a write because two transactions collided | Read again and retry for up to 8 seconds, then say the board is busy. Nothing is half-written. |
 
 ## Who can do what
@@ -173,7 +178,7 @@ The board is public. Every change needs a sign-in, and the API works out who you
 | Volunteer | Their name, and a PIN they chose when signing up | Claim, pick up, reroute, deliver and cancel their own runs |
 | Shelter contact | The shelter and its PIN | Change that shelter's needs |
 | Coordinator | The collection point and its PIN | Add donations at that point, and run the full recount |
-| Organiser | The organiser PIN, set when the app is started or deployed | Reset the sample data (demo mode only), and run the full recount |
+| Organiser | The organiser PIN, set when the app is started or deployed | Reset the sample data (demo mode only). The API also lets the organiser run the full recount, but the page offers that button only on a collection point's dashboard |
 
 - A PIN is kept only as a salted PBKDF2-SHA256 hash, 200,000 rounds.
 - Five wrong PINs in a row lock that account for five minutes, so a short PIN cannot simply be tried until one fits. A wrong PIN and an unknown name get the same answer.
@@ -193,7 +198,7 @@ The board shows this sum live. Its three parts come from different records: a ru
 
 Finished runs and delivered bundles move to a history part of the table, in the same transaction that finishes them. So the board reads only what is live, and costs the same at the end of a long night as at the start. A test checks this: the board reads exactly as many records after 50 deliveries as after 10.
 
-"Recount every record" on a collection point's dashboard is the slow check, done only when someone asks. It adds up every donation and every bundle since the first, history included, and compares the result with the board.
+"Recount every record" on a collection point's dashboard is the slow check, done only when someone asks. It adds up every donation and every bundle since the first, history included, and compares the result with the board. Like the sum on the board, it is several reads, so a sum that looks wrong is counted again and believed only when a second count finds exactly the same records.
 
 ## Distances
 
@@ -265,7 +270,9 @@ A stack without `DemoMode` starts with no shelters and no collection points. The
 - **A volunteer's route goes by distance and nothing else.** It does not know the traffic, how much one volunteer can carry at once, or which claim runs out first. It shows each claim's deadline beside its stop, so the volunteer can judge. Away from any collection point or shelter, the leg from the volunteer's own position is a straight line, while the legs after it are by road.
 - **The route has not been ridden on a phone.** The location was tested in a browser against an imitation of the location service that gave every answer a real one can, and against a real browser that refuses. Nobody has yet carried it round Lucknow.
 - Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
-- When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.
+- When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done. If a claim for part of a bundle is given up, or runs out, before it is picked up, the board keeps the two parts as two bundles with two tags, while on the shelf they are still one bundle under the old tag. The counts stay right. The labels need a person.
+- **The count of wrong PINs can be outrun by a burst.** Guesses sent in the same instant are all checked before the lock lands, so a burst gets as many tries as arrive together, not five. On AWS, API Gateway's limit caps a burst at 40. The demo container has no such limit.
+- **A reset is not one step.** It signs everyone out, waits half a second for requests already under way, wipes, and reloads. A request that was under way for longer than that could still land on the fresh night. It would be one consistent extra donation or request, not a broken count.
 - The board reads every live record on each refresh, and the page refreshes every 4 seconds. That suits one city's night. A much larger drive would need paging or pushed updates.
 - The demo container has nothing that limits how fast requests may come. On AWS that is API Gateway's job.
 

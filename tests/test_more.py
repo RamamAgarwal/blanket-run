@@ -1,5 +1,6 @@
 """Checks beyond the plan: conflicts, crowds, bad input, and the handlers."""
 
+import json
 import random
 import threading
 import time
@@ -9,8 +10,9 @@ import pytest
 from botocore.exceptions import ClientError
 
 import demo_data
+import handlers
 import store as store_module
-from conftest import ORGANISER, TABLE, all_at_once, point, shelter, tap, volunteer
+from conftest import ORGANISER, TABLE, all_at_once, point, shelter, signed_in, tap, volunteer
 from store import Refused
 from test_plan import KINDS, random_action
 
@@ -255,6 +257,40 @@ def test_nonsense_requests_get_a_clear_answer(call):
     assert time.monotonic() - started < 2
 
 
+def test_a_body_nested_absurdly_deep_is_refused_like_any_other_nonsense(call, world):
+    """Brackets nested thousands deep stop Python's JSON reader with an error of their own kind."""
+    [bundle] = world.stock(5)
+    world.want("home", 5)
+    headers = {"authorization": "Bearer " + signed_in(world, volunteer("v1"))}
+
+    def answer_to(handler, body):
+        answer = handler({"body": body, "headers": headers, "pathParameters": {"run_id": "run-none"}}, None)
+        return answer["statusCode"], json.loads(answer["body"]).get("error")
+
+    def nested(depth):
+        return "[" * depth + "]" * depth
+
+    for handler in (handlers.claim, handlers.deliver, handlers.login, handlers.get_board):
+        assert answer_to(handler, nested(100_000)) == (400, "BAD_REQUEST")
+        assert answer_to(handler, '{"bundle_id": %s}' % nested(100_000)) == (400, "BAD_REQUEST")
+
+    # Just shallow enough to be read, and then handed on as a bundle's tag: still only a refusal.
+    deepest = max(depth for depth in range(50, 3000, 10) if _reads(nested(depth)))
+    for depth in (deepest, deepest - 10, deepest - 50, 60):
+        body = '{"bundle_id": %s, "shelter_id": "home", "request_id": "%s"}' % (nested(depth), tap())
+        assert answer_to(handlers.claim, body) in ((400, "BAD_REQUEST"), (404, "NOT_FOUND"))
+    assert world.bundle(bundle)["status"] == "available"
+    world.audit()
+
+
+def _reads(text):
+    try:
+        json.loads(text)
+        return True
+    except RecursionError:
+        return False
+
+
 def test_part_of_a_bundle_and_part_of_a_load_through_the_handlers(call, world):
     [bundle] = world.stock(5)
     world.want("home", 3)
@@ -323,4 +359,210 @@ def test_a_crowd_while_shelters_keep_changing_their_minds(world):
     # None means the board said "busy, look again". False would be a false alarm.
     assert False not in seen, "the board never claimed stock was missing, even in the middle of it"
     assert seen.count(True) > len(seen) / 2, "and most of the time it could give the sum outright"
+    world.audit()
+
+
+@pytest.mark.parametrize("action", ["claim", "pick_up", "deliver", "cancel", "reroute"])
+def test_one_tap_that_arrives_twice_in_the_same_instant_gets_one_answer(world, monkeypatch, action):
+    """Two copies of one tap in flight together, as a phone on a bad signal sends them.
+
+    One copy does the work. The other looked for an earlier answer a moment too soon, found
+    none, and then finds the run already changed, by its own twin. It must be told what the
+    twin was told, not that the run changed after the screen loaded.
+    """
+    bundles = world.stock(10)
+    world.want("home", 10)
+    world.want("near", 10)
+    same = tap()
+    if action == "claim":
+        def job():
+            return world.claim("v1", bundles[0], "home", same)
+    else:
+        run_id = world.claim("v1", bundles[0], "home", tap())["run_id"]
+        if action == "deliver":
+            world.pick_up(run_id, "v1", 1, tap())
+        if action == "reroute":
+            world.want("home", 0)  # nobody wants it there any more, so the run is flagged
+
+        def job():
+            return {
+                "pick_up": lambda: world.pick_up(run_id, "v1", 1, same),
+                "cancel": lambda: world.cancel(run_id, "v1", 1, same),
+                "deliver": lambda: world.deliver(run_id, "v1", 2, 3, same),
+                "reroute": lambda: world.reroute(run_id, "v1", 1, "near", same),
+            }[action]()
+
+    looks, twin = [], []
+    real_get = world._get
+
+    def get(pk, sk):
+        found = real_get(pk, sk)
+        if pk == "REQUEST#" + same and not looks:
+            looks.append(found)
+            twin.append(job())  # the other copy does the whole job right after this one's look
+        return found
+
+    monkeypatch.setattr(world, "_get", get)
+    answer = job()
+
+    assert looks == [None], "this copy looked before its twin had finished"
+    assert answer == {**twin[0], "repeat": True}
+    assert len(world._list("RUN")) + len(world._list("RUN_DONE")) == (2 if action == "deliver" else 1)
+    world.audit()
+
+
+def test_a_different_tap_on_a_run_that_just_changed_is_still_refused(world):
+    """The twin rule above is for one tap sent twice. A second, separate tap is still told to look again."""
+    [bundle] = world.stock(5)
+    world.want("home", 5)
+    run_id = world.claim("v1", bundle, "home", tap())["run_id"]
+    world.pick_up(run_id, "v1", 1, tap())
+
+    with pytest.raises(Refused) as no:
+        world.pick_up(run_id, "v1", 1, tap())
+
+    assert no.value.code == "RUN_CHANGED"
+    world.audit()
+
+
+# ------------------------------------------------------- reset and recount
+
+
+def _sample_tokens(world):
+    people = [volunteer(demo_data.volunteer_id(name)) for name in demo_data.VOLUNTEERS]
+    people += [point(p[0]) for p in demo_data.POINTS] + [shelter(s[0]) for s in demo_data.SHELTERS]
+    return {who["sub"]: signed_in(world, who) for who in people}
+
+
+def test_a_reset_while_people_are_acting_leaves_a_whole_sample_night(call, world, monkeypatch):
+    """The organiser wipes the sample night while volunteers, shelters and points are mid-tap.
+
+    Whatever they were doing, what is left afterwards must be one consistent night: every
+    run with its bundle, every count adding up, and everybody signed out.
+    """
+    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.setattr(demo_data, "SETTLE_SECONDS", 0.2)
+    assert call("POST", "/demo/reset", {}, ORGANISER)[0] == 200
+    bundles = call("GET", "/board")[1]["bundles"]
+    tokens = _sample_tokens(world)
+    stop, seen = threading.Event(), []
+
+    def busy(n):
+        rng = random.Random(n)
+        while not stop.is_set():
+            taps = [
+                ("/runs", {"bundle_id": rng.choice(bundles)["sk"], "shelter_id": rng.choice(demo_data.SHELTERS)[0]},
+                 demo_data.volunteer_id(demo_data.VOLUNTEERS[n % 8])),
+                ("/donations", {"item": "blanket", "size": "single", "quantity": 5}, demo_data.POINTS[n % 4][0]),
+                ("/needs", {"item": "jacket", "size": "large", "needed": rng.choice([5, 10, 20])}, demo_data.SHELTERS[n % 5][0]),
+            ]
+            for path, body, who in taps:
+                seen.append(call("POST", path, {**body, "request_id": tap()}, token=tokens[who])[0])
+
+    with ThreadPoolExecutor(8) as pool:
+        crowd = [pool.submit(busy, n) for n in range(8)]
+        patience = time.monotonic() + 20
+        while seen.count(200) < 5 and time.monotonic() < patience:  # let them get going first
+            time.sleep(0.05)
+        for _ in range(2):
+            assert call("POST", "/demo/reset", {}, ORGANISER)[0] == 200
+        stop.set()
+        for one in crowd:
+            one.result()
+
+    assert 200 in seen and 401 in seen, "they were acting, and then they were signed out"
+    board = call("GET", "/board")[1]
+    assert board["totals"]["holds"] is True
+    assert {p["sk"] for p in board["points"]} == {p[0] for p in demo_data.POINTS}
+    assert {s["sk"] for s in board["shelters"]} == {s[0] for s in demo_data.SHELTERS}
+    assert len(board["runs"]) == 1 and board["totals"]["delivered"] == 5, "the two sample runs, and no others"
+    world.audit()
+    donation = {"item": "blanket", "size": "single", "quantity": 5, "request_id": tap()}
+    assert call("POST", "/donations", donation, token=tokens["point-gomti"])[0] == 401, "an old sign-in stays refused"
+
+
+def test_two_resets_at_once_load_the_sample_night_once(call, world, monkeypatch):
+    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.setattr(demo_data, "SETTLE_SECONDS", 0.2)
+
+    with ThreadPoolExecutor(3) as pool:
+        answers = list(pool.map(lambda _: call("POST", "/demo/reset", {}, ORGANISER), range(3)))
+
+    assert sorted(status for status, _ in answers) == [200, 409, 409]
+    assert {answer["error"] for status, answer in answers if status == 409} == {"RESETTING"}
+    totals = call("GET", "/board")[1]["totals"]
+    assert totals["holds"] and totals["donated"] == sum(d[3] for d in demo_data.DONATIONS)
+    world.audit()
+
+    # The note that a reset is under way is gone afterwards, and one left by a reset that died runs out.
+    assert call("POST", "/demo/reset", {}, ORGANISER)[0] == 200
+    world.client.put_item(TableName=TABLE, Item={**store_module.RESET_KEY, "until": {"N": str(int(time.time()) - 1)}})
+    assert call("POST", "/demo/reset", {}, ORGANISER)[0] == 200
+    world.client.put_item(TableName=TABLE, Item={**store_module.RESET_KEY, "until": {"N": str(int(time.time()) + 60)}})
+    assert call("POST", "/demo/reset", {}, ORGANISER)[0] == 409
+    world.end_reset()
+
+
+def test_a_delivery_in_the_middle_of_a_recount_is_not_a_false_alarm(world, monkeypatch):
+    [bundle] = world.stock(5)
+    world.want("home", 5)
+    run_id = world.carry("v1", bundle, "home")
+    real_list, landed = world._list, []
+
+    def listing(pk, **more):
+        rows = real_list(pk, **more)
+        if pk == "BUNDLE" and not landed:  # counted as on the road, and about to be counted as delivered too
+            landed.append(True)
+            world.deliver(run_id, "v1", 2, 5, tap())
+        return rows
+
+    monkeypatch.setattr(world, "_list", listing)
+    count = world.recount()
+
+    assert landed and count["holds"] is True and (count["on_the_road"], count["delivered"]) == (0, 5)
+
+
+def test_a_recount_that_never_gets_a_still_moment_says_busy_and_not_wrong(world, monkeypatch):
+    world.stock(5)
+    real_list = world._list
+
+    def listing(pk, **more):
+        rows = real_list(pk, **more)
+        if pk == "DONATION":  # a new donation lands after every reading of the donations
+            world.stock(1)
+        return rows
+
+    monkeypatch.setattr(world, "_list", listing)
+    count = world.recount()
+
+    assert count["holds"] is None and "kept changing" in count["message"]
+    monkeypatch.undo()
+    assert world.recount()["holds"] is True
+    world.audit()
+
+
+def test_a_sum_that_is_really_wrong_is_still_reported_by_the_recount(world):
+    world.stock(5)
+    world.client.update_item(
+        TableName=TABLE, Key={"pk": {"S": "TOTALS"}, "sk": {"S": "TOTALS"}},
+        UpdateExpression="ADD donated :one", ExpressionAttributeValues={":one": {"N": "1"}},
+    )
+    count = world.recount()
+    assert count["holds"] is False and "do not add up" in count["message"]
+
+
+def test_the_time_of_pickup_stays_with_leftovers_and_with_a_load_that_is_split(world):
+    first, second = world.stock(10)
+    world.want("home", 10)
+    world.want("near", 2)
+    run_id = world.carry("v1", first, "home")
+    picked_up_at = world.run(run_id)["picked_up_at"]
+
+    left = world.deliver(run_id, "v1", 2, 3, tap())["left_over_run_id"]
+    assert world.run(left)["picked_up_at"] == picked_up_at
+
+    other = world.carry("v2", second, "home")
+    world.want("home", 6)  # 3 delivered and 5 on the way: two too many now
+    moved = world.reroute(other, "v2", 2, "near", tap())["moved_run_id"]
+    assert moved != other and world.run(moved)["picked_up_at"] == world.run(other)["picked_up_at"]
     world.audit()

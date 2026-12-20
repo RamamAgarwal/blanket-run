@@ -107,7 +107,7 @@ def action(*roles):
                 body = json.loads(raw)
                 if not isinstance(body, dict):
                     raise ValueError("body is not an object")
-            except ValueError:
+            except (ValueError, RecursionError):  # RecursionError: brackets nested thousands deep
                 return _answer(400, {"error": "BAD_REQUEST", "message": "The request was not valid JSON."})
             try:
                 who = _caller(event) if roles else None
@@ -119,6 +119,10 @@ def action(*roles):
                 return _answer(200, work(get_store(), body, event.get("pathParameters") or {}, who))
             except Refused as no:
                 return _answer(no.status, {"error": no.code, "message": no.message, **no.details})
+            except (RecursionError, UnicodeError):
+                # A value nested almost too deep to read, or half of a character pair that
+                # cannot be stored as text: nobody's real request.
+                return _answer(400, {"error": "BAD_REQUEST", "message": "The request was not valid JSON."})
             except Exception:
                 log.exception("unexpected error in %s", work.__name__)
                 return _answer(500, {"error": "SERVER_ERROR", "message": "Something broke on our side. Try again."})
@@ -238,5 +242,10 @@ def recount(store, body, path, who):
 def reset_demo(store, body, path, who):
     if not demo_mode():
         raise Refused("DEMO_ONLY", "Reset only works in demo mode.", 403)
-    demo_data.load(store)
+    if not store.start_reset():
+        raise Refused("RESETTING", "A reset is already under way. Give it a moment, then look again.")
+    try:
+        demo_data.load(store)
+    finally:
+        store.end_reset()
     return {"message": "Sample data is back to the start."}

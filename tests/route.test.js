@@ -606,6 +606,20 @@ test("a reading from the browser is checked before it is believed", () => {
   assert.notEqual(R.readFix(reading(0, 80.94, 10)), null); // on the equator is fine
 });
 
+test("a reading at the same spot that turns sharp enough to name the place is news", () => {
+  const spot = (accuracy) => ({ lat: 26.85, lng: 80.999, accuracy });
+  const places = [{ sk: "point-gomti", lat: "26.8500", lng: "80.9990" }];
+  // A first loose reading cannot say which place this is; the sharp one that follows can.
+  assert.equal(R.placeAt(spot(400), places), null);
+  assert.equal(R.movedOn(spot(400), spot(12)), true);
+  assert.notEqual(R.placeAt(spot(12), places), null);
+  assert.equal(R.movedOn(spot(12), spot(400)), true); // and the other way: it can no longer say
+  // Sharper or looser on the same side of that line changes nothing on the page.
+  assert.equal(R.movedOn(spot(150), spot(12)), false);
+  assert.equal(R.movedOn(spot(900), spot(400)), false);
+  assert.equal(R.movedOn(spot(null), spot(12)), false);
+});
+
 test("a small wobble in the reading is not a move, a real move is", () => {
   const at = (lat, lng, accuracy = 20) => ({ lat, lng, accuracy });
   const here = at(26.85, 80.94);

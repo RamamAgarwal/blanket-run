@@ -106,6 +106,10 @@ class Web(BaseHTTPRequestHandler):
             return answer
 
     def _file(self, path):
+        if path == "/config.js":
+            # This server is its own API, whatever name or address the page was opened by: a
+            # phone on the same Wi-Fi asks by the laptop's address, and must not be sent elsewhere.
+            return self._send(200, "text/javascript", b'window.API_BASE = "/api";\n')
         wanted = FRONTEND / "index.html" if path == "/" else (FRONTEND / unquote(path).lstrip("/")).resolve()
         if not wanted.is_relative_to(FRONTEND) or not wanted.is_file():
             return self._send(404, "text/plain", b"Not found")

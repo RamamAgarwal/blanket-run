@@ -28,6 +28,7 @@ import math
 import random
 import re
 import time
+import unicodedata
 import uuid
 from decimal import Decimal
 
@@ -59,6 +60,8 @@ MAX_KEY_BYTES = 1024  # the longest sort key DynamoDB will take
 # The two kinds of place that can sign up: {role: (record kind, start of its ID, what to call it)}
 PLACES = {"shelter": ("SHELTER", "shelter-", "a shelter"), "point": ("POINT", "point-", "a collection point")}
 LOCK_MINUTES = 5
+RESET_KEY = {"pk": {"S": "RESET"}, "sk": {"S": "RESET"}}  # present while the sample night is being reloaded
+RESET_SECONDS = 60
 
 
 class Refused(Exception):
@@ -96,8 +99,19 @@ def can_be_a_key(text):
 
 
 def letters_of(name):
-    """What is left of a name when case, spaces and punctuation are ignored."""
-    return "".join(c for c in name.casefold() if c.isalnum()) if isinstance(name, str) else ""
+    """What is left of a name when case, spaces and punctuation are ignored.
+
+    A mark that belongs to a letter is kept with it. In Hindi the vowel signs are such
+    marks, and without them "कबीर" and "कुबेर" would be one name.
+    """
+    if not isinstance(name, str):
+        return ""
+    kept, after_a_letter = [], False
+    for c in unicodedata.normalize("NFC", name.casefold()):
+        after_a_letter = c.isalnum() or (after_a_letter and unicodedata.category(c).startswith("M"))
+        if after_a_letter:
+            kept.append(c)
+    return "".join(kept)
 
 
 def volunteer_account(name):
@@ -224,17 +238,36 @@ class Store:
         This is the slow, thorough version of the sum on the board. It reads all of
         history, a page at a time, so it runs only when someone asks for it.
         """
-        donations = self._list("DONATION")
-        live, done, needs = self._list("BUNDLE"), self._list("BUNDLE_DONE"), self._list("NEED")
-        donated = sum(d["quantity"] for d in donations)
-        in_stock = sum(b["quantity"] for b in live if b["status"] == "available")
-        on_the_road = sum(b["quantity"] for b in live if b["status"] in ON_THE_ROAD)
-        delivered = sum(b["quantity"] for b in done)
-        holds = (
-            donated == in_stock + on_the_road + delivered
-            and donated == self._donated()
-            and delivered == sum(n["delivered"] for n in needs)
-        )
+        before = None
+        for look in range(6):
+            time.sleep(0.05 * look)
+            donations = self._list("DONATION")
+            live, done, needs = self._list("BUNDLE"), self._list("BUNDLE_DONE"), self._list("NEED")
+            running_total = self._donated()
+            donated = sum(d["quantity"] for d in donations)
+            in_stock = sum(b["quantity"] for b in live if b["status"] == "available")
+            on_the_road = sum(b["quantity"] for b in live if b["status"] in ON_THE_ROAD)
+            delivered = sum(b["quantity"] for b in done)
+            holds = (
+                donated == in_stock + on_the_road + delivered
+                and donated == running_total
+                and delivered == sum(n["delivered"] for n in needs)
+            )
+            if holds:
+                break
+            # As on the board: these are several reads, and a delivery landing between two of
+            # them is counted twice for an instant. A wrong sum is believed only when a second
+            # count finds exactly the same records. If they keep moving, the answer is "busy".
+            picture = (
+                running_total,
+                sorted((d["sk"], d["quantity"]) for d in donations),
+                sorted((b["sk"], b["status"], b["quantity"]) for b in live),
+                sorted((b["sk"], b["quantity"]) for b in done),
+                sorted((n["sk"], n["delivered"]) for n in needs),
+            )
+            if picture == before:
+                break
+            before, holds = picture, None
         counted = f"{len(donations)} donations and {len(live) + len(done)} bundles"
         return {
             "donations": len(donations),
@@ -248,6 +281,9 @@ class Store:
                 f"Recounted {counted} from the first record: {donated} donated = {in_stock} in stock "
                 f"+ {on_the_road} on the road + {delivered} delivered."
                 if holds
+                else "The records kept changing while they were being counted, so there is no sum yet. "
+                "Nothing is known to be wrong. Count again in a moment."
+                if holds is None
                 else f"Recounted {counted}, and they do not add up. Please tell the organisers."
             ),
         }
@@ -383,20 +419,37 @@ class Store:
         `attempt` reads, checks, and returns (writes, result), or None if it
         tidied something up and wants to start again.
         """
-        if not isinstance(request_id, str) or not 8 <= len(request_id) <= 80:
+        if not isinstance(request_id, str) or not 8 <= len(request_id) <= 80 or not can_be_a_key(request_id):
             raise Refused("BAD_REQUEST", "Each action needs a request_id of 8 to 80 characters.", 400)
         fingerprint = hashlib.sha256(json.dumps([action, details], sort_keys=True).encode()).hexdigest()
         give_up_at = time.monotonic() + RETRY_FOR_SECONDS
         tries = 0
+
+        def first_answer():
+            """What this same tap was told when it worked before, or None if it has not."""
+            earlier = self._get("REQUEST#" + request_id, "REQUEST")
+            if not earlier:
+                return None
+            if earlier["fingerprint"] != fingerprint:
+                raise Refused("BAD_REQUEST", "That request_id was already used for something else.", 400)
+            return {**json.loads(earlier["result"]), "repeat": True}
+
         while time.monotonic() < give_up_at:
             # A repeat of a tap that already worked gets the first answer again.
-            earlier = self._get("REQUEST#" + request_id, "REQUEST")
-            if earlier:
-                if earlier["fingerprint"] != fingerprint:
-                    raise Refused("BAD_REQUEST", "That request_id was already used for something else.", 400)
-                return {**json.loads(earlier["result"]), "repeat": True}
+            repeat = first_answer()
+            if repeat:
+                return repeat
 
-            planned = attempt()
+            try:
+                planned = attempt()
+            except Refused:
+                # Two copies of one tap can arrive together. If the other copy finished between
+                # our look above and this refusal, then what we were refused for is its own
+                # work: the run "changed" because this very tap changed it. Say what it was told.
+                repeat = first_answer()
+                if repeat:
+                    return repeat
+                raise
             if planned:
                 writes, result = planned
                 remember = self._put(
@@ -805,6 +858,7 @@ class Store:
                             "status": "returning",
                             "version": 1,
                             "promised_at": int(self.clock() * 1000),
+                            **({"picked_up_at": run["picked_up_at"]} if "picked_up_at" in run else {}),
                         }
                     ),
                 ]
@@ -875,8 +929,9 @@ class Store:
                     "version": 1,
                     "promised_at": now,
                 }
-                if "expires_at" in run:
-                    moved["expires_at"] = run["expires_at"]
+                for carried_over in ("expires_at", "picked_up_at"):
+                    if carried_over in run:
+                        moved[carried_over] = run[carried_over]
                 writes += [
                     self._update(
                         "RUN", run_id,
@@ -1102,7 +1157,7 @@ class Store:
         """A new volunteer chooses a name and a PIN."""
         name = " ".join(name.split()) if isinstance(name, str) else ""
         account_id = volunteer_account(name)
-        if not account_id or not 2 <= len(name) <= 30 or len(account_id) < 6:
+        if not account_id or not 2 <= len(name) <= 30 or len(account_id) < 6 or not can_be_a_key(name):
             raise Refused("BAD_REQUEST", "Enter your name, 2 to 30 letters.", 400)
         if not (isinstance(pin, str) and re.fullmatch(r"\d{4,12}", pin)):
             raise Refused("BAD_REQUEST", "Choose a PIN of 4 to 12 digits.", 400)
@@ -1126,7 +1181,7 @@ class Store:
         kind, prefix, what = PLACES[role]
         name = " ".join(name.split()) if isinstance(name, str) else ""
         letters = letters_of(name)
-        if not 3 <= len(name) <= 40 or len(letters) < 3:
+        if not 3 <= len(name) <= 40 or len(letters) < 3 or not can_be_a_key(name):
             raise Refused("BAD_REQUEST", "Enter the name of the place, 3 to 40 letters.", 400)
         if not isinstance(area, str) or area not in AREAS:
             raise Refused("BAD_REQUEST", "Choose the part of town from the list.", 400)
@@ -1152,16 +1207,61 @@ class Store:
 
     # -------------------------------------------------------------- demo data
 
-    def clear(self):
-        """Delete every record. Only the demo reset and the tests call this."""
-        scan = {"TableName": self.table, "ProjectionExpression": "pk, sk", "ConsistentRead": True}
-        while True:
-            page = self.client.scan(**scan)
-            for row in page["Items"]:
-                self.client.delete_item(TableName=self.table, Key=row)
-            if "LastEvaluatedKey" not in page:
+    def clear(self, settle=0):
+        """Delete every record. Only the demo reset and the tests call this.
+
+        A reset can come while people are in the middle of things, so the order matters.
+        The sign-ins go first: from then on every token is refused and nobody can start
+        anything new. `settle` seconds are then given to requests that were already past
+        that check. Then everything else goes, and the table is read again until a whole
+        look finds nothing, because a request still under way can write behind the look.
+        """
+        self._wipe("LOGIN")
+        time.sleep(settle)
+        for _ in range(50):
+            if not self._wipe():
                 return
-            scan["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+        raise RuntimeError("the table would not stay empty: something keeps writing to it")
+
+    def _wipe(self, pk=None):
+        """Delete every record, or every record of one kind. Returns how many were found."""
+        read = {"TableName": self.table, "ProjectionExpression": "pk, sk", "ConsistentRead": True}
+        if pk:
+            read.update(KeyConditionExpression="pk = :pk", ExpressionAttributeValues={":pk": {"S": pk}})
+        found = 0
+        while True:
+            page = self.client.query(**read) if pk else self.client.scan(**read)
+            for key in page["Items"]:
+                if key != RESET_KEY:  # the note that a reset is under way outlives the wipe
+                    self.client.delete_item(TableName=self.table, Key=key)
+                    found += 1
+            if "LastEvaluatedKey" not in page:
+                return found
+            read["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    def start_reset(self):
+        """Note that a reset is under way. False if another one already is.
+
+        Two resets at once would wipe each other's half-loaded sample night. The note
+        runs out by itself after a minute, in case a reset died before removing it.
+        """
+        now = int(time.time())
+        try:
+            self.client.put_item(
+                TableName=self.table,
+                Item={**RESET_KEY, "until": {"N": str(now + RESET_SECONDS)}},
+                ConditionExpression="attribute_not_exists(pk) OR #until < :now",
+                ExpressionAttributeNames={"#until": "until"},
+                ExpressionAttributeValues={":now": {"N": str(now)}},
+            )
+            return True
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            return False
+
+    def end_reset(self):
+        self.client.delete_item(TableName=self.table, Key=RESET_KEY)
 
     def set_roads(self, km):
         """Save road distances: {"from|to": km}. See local/roads.py."""

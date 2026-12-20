@@ -503,3 +503,29 @@ def test_a_copy_on_the_internet_refuses_the_secrets_published_with_the_code():
     assert too_short.returncode != 0 and "at least 8" in too_short.stderr
     weak_secret = start(SESSION_SECRET="s" * 10, ORGANISER_PIN="p" * 12)
     assert weak_secret.returncode != 0 and "at least 32" in weak_secret.stderr
+
+
+def test_hindi_names_that_differ_only_in_their_vowel_signs_are_different_people(call, world):
+    assert call("POST", "/volunteers", {"name": "कबीर", "pin": "4821"})[0] == 200
+    status, other = call("POST", "/volunteers", {"name": "कुबेर", "pin": "9173"})
+    assert status == 200 and other["account_id"] != "vol-कबीर"
+    assert call("POST", "/login", {"name": "कुबेर", "pin": "4821"})[0] == 401, "one cannot sign in as the other"
+    assert call("POST", "/login", {"name": " कबीर ", "pin": "4821"})[0] == 200
+    assert call("POST", "/volunteers", {"name": "कबीर", "pin": "0000"})[1]["error"] == "NAME_TAKEN"
+
+    assert call("POST", "/shelters", {"name": "रीता सदन", "area": "Chowk", "pin": "4821"})[0] == 200
+    assert call("POST", "/shelters", {"name": "रीतू सदन", "area": "Chowk", "pin": "4821"})[0] == 200
+    # Marks with no letter to belong to are not a name.
+    assert call("POST", "/volunteers", {"name": "\u0301\u0301\u0301\u0301", "pin": "4821"})[0] == 400
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/login", {"name": "Volunteer 1", "pin": "\ud800\ud800\ud800\ud800"}),
+    ("/login", {"name": "\ud800\ud800\ud800", "pin": "7391"}),
+    ("/login", {"account_id": "\udfff", "pin": "7391"}),
+    ("/volunteers", {"name": "Half A Pair \ud83e", "pin": "4821"}),
+    ("/shelters", {"name": "Half A Pair \ud83e", "area": "Chowk", "pin": "4821"}),
+])
+def test_text_that_cannot_be_stored_is_refused_and_breaks_nothing(call, world, path, body):
+    status, answer = call("POST", path, body)
+    assert status in (400, 401) and answer["error"] in ("BAD_REQUEST", "WRONG_PIN")

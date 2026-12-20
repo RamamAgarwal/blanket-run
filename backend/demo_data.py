@@ -12,6 +12,8 @@ import auth
 
 # Every sample person and place signs in with this PIN. The page shows it in demo mode.
 PIN = "2026"
+# A reset first signs everybody out, then waits this long for requests already under way.
+SETTLE_SECONDS = 0.5
 
 POINTS = [
     ("point-gomti", "Gomti Nagar Library Desk", "Gomti Nagar", "26.8500", "80.9990"),
@@ -65,20 +67,13 @@ def load(store):
     Donations, needs and the first runs go through the same code as real use, so
     the stock sum is right from the first screen.
     """
-    store.clear()
+    store.clear(settle=SETTLE_SECONDS)
     for place_id, name, area, lat, lng in POINTS:
         store.add_place("POINT", place_id, name=name, area=area, lat=lat, lng=lng)
     for place_id, name, area, lat, lng in SHELTERS:
         store.add_place("SHELTER", place_id, name=name, area=area, lat=lat, lng=lng)
     for name in VOLUNTEERS:
         store.add_place("VOLUNTEER", volunteer_id(name), name=name)
-    salted = auth.hash_pin(PIN)  # worked out once and shared, so a reset stays quick
-    for place_id, name, *_ in POINTS:
-        store.set_pin(place_id, "point", name, salted=salted)
-    for place_id, name, *_ in SHELTERS:
-        store.set_pin(place_id, "shelter", name, salted=salted)
-    for name in VOLUNTEERS:
-        store.set_pin(volunteer_id(name), "volunteer", name, salted=salted)
     # Driving distances between the sample places, looked up once by local/roads.py.
     store.set_roads(json.loads((Path(__file__).parent / "roads.json").read_text(encoding="utf-8"))["km"])
 
@@ -98,3 +93,13 @@ def load(store):
     store.deliver(done["run_id"], nandini, 2, 5, tap())
     moving = store.claim(kabir, bundles["point-aliganj", "jacket", "large"][0], "shelter-daliganj", tap())
     store.pick_up(moving["run_id"], kabir, 1, tap())
+
+    # The sign-ins come last. Until they exist nobody can sign in, so nobody can act on a
+    # night that is only half loaded.
+    salted = auth.hash_pin(PIN)  # worked out once and shared, so a reset stays quick
+    for place_id, name, *_ in POINTS:
+        store.set_pin(place_id, "point", name, salted=salted)
+    for place_id, name, *_ in SHELTERS:
+        store.set_pin(place_id, "shelter", name, salted=salted)
+    for name in VOLUNTEERS:
+        store.set_pin(volunteer_id(name), "volunteer", name, salted=salted)

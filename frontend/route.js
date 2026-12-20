@@ -52,10 +52,13 @@
 
   const rough = (fix) => fix.accuracy !== null && fix.accuracy > ROUGH_M;
 
-  /** Has the volunteer moved far enough since `last` to change what the page says? */
+  const loose = (fix) => fix.accuracy !== null && fix.accuracy > AT_WITHIN_M;
+
+  /** Has the volunteer moved far enough since `last` to change what the page says? A reading at
+      the same spot that has become sharp enough to name the place (or too loose to) counts too. */
   function movedOn(last, fix) {
     if (!last) return true;
-    return !(straightKm(last, fix) < MOVED_KM) || rough(last) !== rough(fix);
+    return !(straightKm(last, fix) < MOVED_KM) || rough(last) !== rough(fix) || loose(last) !== loose(fix);
   }
 
   /** The place the volunteer is standing at, if any: the nearest of `places` within AT_KM.
