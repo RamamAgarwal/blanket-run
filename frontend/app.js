@@ -220,14 +220,17 @@ async function signIn(key, path, body) {
     });
     result = { ok: answer.ok, ...(await answer.json()) };
   } catch { /* no connection */ }
-  state.busy = false;
   for (const typed of Object.keys(state.form)) if (typed.startsWith("pin-")) delete state.form[typed];
   if (result?.ok && result.token) {
     remember(key, { id: result.account_id, name: result.name, token: result.token });
     state.notice = key === "organiser" ? null : { kind: "yes", text: sentence(result.message) };
+    // A place that has just signed up is not on the board this page holds, so fetch it again.
+    if (key === "shelter" || key === "point") await refresh();
+    for (const typed of ["name-", "area-", "joining-"]) delete state.form[typed + key];
   } else {
     state.notice = { kind: "no", text: result?.message ? sentence(result.message) : "We could not reach the board. Check your connection and try again." };
   }
+  state.busy = false;
   if (DASHBOARDS[key] && state.me[key]) go(key); // straight to your own dashboard
   else draw();
   return result;
@@ -371,18 +374,27 @@ function signInScreen() {
   const kinds = { run: "Volunteer", shelter: "Shelter", point: "Collection point" };
   const forms = {
     run: () => signInForm("run", {
-      title: "Who is carrying?", canJoin: true,
+      title: "Who is carrying?",
       lead: "Sign in to claim a bundle. Your PIN means nobody else can claim, deliver or cancel in your name.",
+      join: { path: "/volunteers", offer: "New volunteer? Sign up" },
     }),
     shelter: () => signInForm("shelter", {
       title: "Which shelter are you?", placeLabel: "Your shelter",
       places: shelters.map((x) => [x.sk, `${x.name}, ${x.area}`]),
       lead: "Sign in to say what you need. Only your shelter can change its own numbers.",
+      join: {
+        path: "/shelters", offer: "New shelter? Sign up", title: "Add your shelter", nameLabel: "Name of the shelter",
+        lead: "Give the shelter's name and the part of town it is in. Once it is on the board you say what it needs.",
+      },
     }),
     point: () => signInForm("point", {
       title: "Which collection point are you?", placeLabel: "Your collection point",
       places: points.map((x) => [x.sk, `${x.name}, ${x.area}`]),
       lead: "Sign in to add donations. Only your collection point can add to its own stock.",
+      join: {
+        path: "/points", offer: "New collection point? Sign up", title: "Add your collection point", nameLabel: "Name of the collection point",
+        lead: "Give its name and the part of town it is in. Once it is on the board you add what has been donated there.",
+      },
     }),
   };
   return [
@@ -396,34 +408,40 @@ function signInScreen() {
   ];
 }
 
-/** The sign-in form for one kind of profile. With `places` you choose from a list; without, you type your name. */
-function signInForm(key, { title, lead, places, placeLabel, canJoin }) {
+/** The form for one kind of profile, to sign in or to sign up. A volunteer types a name.
+    A shelter or collection point is chosen from `places` to sign in, and to sign up gives
+    its name and its part of town. `join` says where a sign-up is sent and how to word it. */
+function signInForm(key, { title, lead, places, placeLabel, join }) {
   const { demo, join_code_needed: needsCode } = state.board;
-  const joining = canJoin && state.form["joining-" + key];
+  const areas = state.board.areas ?? [];
+  const canJoin = !places || areas.length > 0;
+  const nobodyYet = places?.length === 0 && canJoin; // nothing to sign in to, so go straight to signing up
+  const joining = canJoin && (nobodyYet || Boolean(state.form["joining-" + key]));
   const place = places && (places.some(([id]) => id === state.form["place-" + key]) ? state.form["place-" + key] : places[0]?.[0]);
-  const go = () => {
+  const area = areas.includes(state.form["area-" + key]) ? state.form["area-" + key] : areas[0];
+  const send = () => {
     const pin = state.form["pin-" + key] ?? "";
-    if (places) return signIn(key, "/login", { account_id: place, pin });
     const name = state.form["name-" + key] ?? "";
-    return joining
-      ? signIn(key, "/volunteers", { name, pin, join_code: state.form["code-" + key] ?? "" })
-      : signIn(key, "/login", { name, pin });
+    if (joining) return signIn(key, join.path, { name, pin, ...(places && { area }), join_code: state.form["code-" + key] ?? "" });
+    return signIn(key, "/login", places ? { account_id: place, pin } : { name, pin });
   };
-  const onkeydown = (e) => { if (e.key === "Enter") go(); };
+  const onkeydown = (e) => { if (e.key === "Enter") send(); };
+  const adding = joining && places; // a new place, as against a new volunteer
   return h("section.panel.signin",
-    h("h2", title),
-    h("p", lead),
-    places
+    h("h2", adding ? join.title : title),
+    h("p", adding ? join.lead : lead),
+    places && !joining
       ? chooser("place-" + key, placeLabel, places, place, (v) => { state.form["place-" + key] = v; drawMain(); })
-      : textBox("name-" + key, "Your name", { maxlength: 30, onkeydown }),
+      : textBox("name-" + key, adding ? join.nameLabel : "Your name", { maxlength: adding ? 40 : 30, onkeydown }),
+    adding && chooser("area-" + key, "Part of town", areas.map((a) => [a, a]), area, (v) => { state.form["area-" + key] = v; drawMain(); }),
     textBox("pin-" + key, joining ? "Choose a PIN of 4 to 12 digits" : "PIN",
       { type: "password", inputmode: "numeric", maxlength: 12, autocapitalize: "off", onkeydown }),
     joining && needsCode && textBox("code-" + key, "Join code from the organiser", { autocapitalize: "off", onkeydown }),
     h("div.row",
-      button(joining ? "Sign up" : "Sign in", go, "main", { id: "signin-" + key }),
-      canJoin && button(joining ? "I already have a PIN" : "New volunteer? Sign up",
+      button(joining ? "Sign up" : "Sign in", send, "main", { id: "signin-" + key }),
+      canJoin && !nobodyYet && button(joining ? "I already have a PIN" : join.offer,
         () => { state.form["joining-" + key] = !joining; state.notice = null; draw(); }, "plain", { id: "join-" + key })),
-    demo && h("p.quiet", places
+    demo && !adding && h("p.quiet", places
       ? `Demo: the PIN for every sample place is ${demo.pin}.`
       : `Demo: sign in as ${demo.volunteers.join(", ")}. The PIN for every sample person is ${demo.pin}.`));
 }
@@ -468,6 +486,8 @@ function boardScreen() {
     h("div.panel",
       h("h1", "Warm things, carried to where they are needed tonight"),
       h("p", "Donated blankets and jackets wait at collection points. Shelters say what they need. Volunteers claim a bundle and carry it over."),
+      state.board.demo_mode && !state.board.demo &&
+        h("p.quiet", "The sample night has not been loaded. The organiser can load it with Reset sample data at the bottom of this page."),
       h("div.roles",
         [["run", "I can carry a bundle", "Claim one and take it to a shelter"],
          ["shelter", "I run a shelter", "Say what you need, or change it"],
@@ -477,6 +497,7 @@ function boardScreen() {
     stockSum(),
     h("div.columns.three",
       h("section.panel", h("h2", "Ready to collect"),
+        points.length === 0 && h("div.place", h("p.quiet", "No collection points yet.")),
         points.map((p) => {
           const groups = alike(ready().filter((b) => b.point_id === p.sk));
           return h("div.place", h("header", h("h3", p.name), h("span.quiet", p.area)),
@@ -486,7 +507,9 @@ function boardScreen() {
                   h("b.number", g.length === 1 ? `1 bundle of ${g[0].quantity}` : `${g.length} bundles of ${g[0].quantity}`)))))
               : h("p.quiet", "Nothing in stock here."));
         })),
-      h("section.panel", h("h2", "What shelters need"), shelters.map(shelterNeeds)),
+      h("section.panel", h("h2", "What shelters need"),
+        shelters.length === 0 && h("div.place", h("p.quiet", "No shelters yet.")),
+        shelters.map(shelterNeeds)),
       h("section.panel", h("h2", "On the road"),
         h("div.place", runs.length
           ? h("ul.lines", runs.map((r) => h("li",

@@ -15,7 +15,7 @@ from botocore.config import Config
 
 import auth
 import demo_data
-from catalogue import ITEMS
+from catalogue import AREAS, ITEMS
 from store import ORGANISER, Refused, Store, volunteer_account
 
 log = logging.getLogger()
@@ -137,12 +137,15 @@ def _own(who, asked, what):
 
 @action()
 def get_board(store, body, path, who):
-    demo = {"pin": demo_data.PIN, "volunteers": demo_data.VOLUNTEERS} if demo_mode() else None
+    board = store.board()
+    # The sample PIN is only worth showing once the sample people and places are there to use it.
+    loaded = demo_mode() and any(p["sk"] == demo_data.POINTS[0][0] for p in board["points"])
     return {
-        **store.board(),
+        **board,
         "catalogue": ITEMS,
+        "areas": sorted(AREAS),
         "demo_mode": demo_mode(),
-        "demo": demo,
+        "demo": {"pin": demo_data.PIN, "volunteers": demo_data.VOLUNTEERS} if loaded else None,
         "join_code_needed": bool(os.environ.get("JOIN_CODE")),
     }
 
@@ -156,13 +159,30 @@ def login(store, body, path, who):
     return _session(store.sign_in(account, body.get("pin"), organiser_pin=os.environ.get("ORGANISER_PIN") or None))
 
 
-@action()
-def sign_up(store, body, path, who):
+def _may_join(body):
+    """Stop a sign-up that could not be finished, or that lacks the organiser's join code."""
     _secret()  # stop before making an account nobody could be signed in to
     code = os.environ.get("JOIN_CODE", "")
     if code and not (isinstance(body.get("join_code"), str) and auth.same(body["join_code"].strip(), code)):
         raise Refused("WRONG_CODE", "That join code is not right. Ask the organiser for it.", 403)
+
+
+@action()
+def sign_up(store, body, path, who):
+    _may_join(body)
     return _session(store.sign_up(body.get("name"), body.get("pin")))
+
+
+@action()
+def sign_up_shelter(store, body, path, who):
+    _may_join(body)
+    return _session(store.sign_up_place("shelter", body.get("name"), body.get("area"), body.get("pin")))
+
+
+@action()
+def sign_up_point(store, body, path, who):
+    _may_join(body)
+    return _session(store.sign_up_place("point", body.get("name"), body.get("area"), body.get("pin")))
 
 
 @action("volunteer")

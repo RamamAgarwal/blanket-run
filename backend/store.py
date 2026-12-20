@@ -35,7 +35,7 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 import auth
-from catalogue import BUNDLE_SIZE, MAX_DONATION, describe, is_known, kind_name
+from catalogue import AREAS, BUNDLE_SIZE, MAX_DONATION, describe, is_known, kind_name
 
 _to_dynamo = TypeSerializer().serialize
 _from_dynamo = TypeDeserializer().deserialize
@@ -56,6 +56,8 @@ TAG_LETTERS = "ACDEFHJKLMNPQRTUVWXY3479"  # no look-alikes such as O/0 or I/1
 ORGANISER = "organiser"
 MAX_WRONG_PINS = 5
 MAX_KEY_BYTES = 1024  # the longest sort key DynamoDB will take
+# The two kinds of place that can sign up: {role: (record kind, start of its ID, what to call it)}
+PLACES = {"shelter": ("SHELTER", "shelter-", "a shelter"), "point": ("POINT", "point-", "a collection point")}
 LOCK_MINUTES = 5
 
 
@@ -93,9 +95,14 @@ def can_be_a_key(text):
         return False  # not text that can be stored at all
 
 
+def letters_of(name):
+    """What is left of a name when case, spaces and punctuation are ignored."""
+    return "".join(c for c in name.casefold() if c.isalnum()) if isinstance(name, str) else ""
+
+
 def volunteer_account(name):
     """The account ID for a volunteer's name: "Zoya K." and "zoya k" are the same person."""
-    letters = "".join(c for c in name.casefold() if c.isalnum()) if isinstance(name, str) else ""
+    letters = letters_of(name)
     return "vol-" + letters if letters else None
 
 
@@ -1109,6 +1116,39 @@ class Store:
         if not self._write(writes):
             raise Refused("NAME_TAKEN", "Someone already uses that name. Add an initial or a second name.")
         return {"account_id": account_id, "role": "volunteer", "name": name}
+
+    def sign_up_place(self, role, name, area, pin):
+        """A new shelter or collection point gives its name, its part of town and a PIN.
+
+        It starts with nothing: a shelter then says what it needs, and a collection
+        point adds what it has been given.
+        """
+        kind, prefix, what = PLACES[role]
+        name = " ".join(name.split()) if isinstance(name, str) else ""
+        letters = letters_of(name)
+        if not 3 <= len(name) <= 40 or len(letters) < 3:
+            raise Refused("BAD_REQUEST", "Enter the name of the place, 3 to 40 letters.", 400)
+        if not isinstance(area, str) or area not in AREAS:
+            raise Refused("BAD_REQUEST", "Choose the part of town from the list.", 400)
+        if not (isinstance(pin, str) and re.fullmatch(r"\d{4,12}", pin)):
+            raise Refused("BAD_REQUEST", "Choose a PIN of 4 to 12 digits.", 400)
+        taken = Refused("NAME_TAKEN", f"There is already {what} with that name. Add the street or the part of town.")
+        # The ID comes from the name, so the write below refuses the same name twice. Places
+        # loaded as sample data have short IDs of their own, so compare names as well.
+        if any(letters_of(place["name"]) == letters for place in self._list(kind)):
+            raise taken
+        account_id = prefix + letters
+        lat, lng = AREAS[area]
+        salt, hashed = auth.hash_pin(pin)
+        writes = [
+            self._put({"pk": kind, "sk": account_id, "name": name, "area": area, "lat": lat, "lng": lng}),
+            self._put({"pk": "LOGIN", "sk": account_id, "role": role, "name": name,
+                       "salt": salt, "hash": hashed, "fails": 0}),
+            self._event("joined", name, f"joined as {what} in {area}"),
+        ]
+        if not self._write(writes):
+            raise taken
+        return {"account_id": account_id, "role": role, "name": name}
 
     # -------------------------------------------------------------- demo data
 

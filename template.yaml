@@ -105,6 +105,22 @@ Resources:
       Events:
         Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/volunteers" } }
 
+  SignUpShelterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.sign_up_shelter
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/shelters" } }
+
+  SignUpPointFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.sign_up_point
+      Policies: [{ DynamoDBCrudPolicy: { TableName: !Ref Table } }]
+      Events:
+        Http: { Type: HttpApi, Properties: { ApiId: !Ref Api, Method: POST, Path: "/points" } }
+
   RecountFunction:
     Type: AWS::Serverless::Function
     Properties:

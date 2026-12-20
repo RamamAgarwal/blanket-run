@@ -15,6 +15,8 @@ Built for [Winter Hacks](https://www.wemakedevs.org/aws/winter) by WeMakeDevs wi
 
 A browser tab is signed in as one profile at a time. It shows the board and that profile's own dashboard. The other two dashboards are not in its menu, and their addresses lead back to its own.
 
+Volunteers, shelters and collection points can each sign up on the Sign in screen, with a name and a PIN of their own.
+
 ## Run it on Windows
 
 You need Python 3.13 and Docker Desktop (open and running). You do not need an AWS account.
@@ -36,7 +38,7 @@ docker compose up -d
 Open http://localhost:8080. The board needs no sign-in. For anything else, choose Sign in and say whether you are a volunteer, a shelter or a collection point:
 
 - The sample night has eight volunteers, five shelters and four collection points. Every sample account has the PIN `2026`, and in demo mode the sign-in form says so.
-- You can also sign up as a new volunteer with your own name and PIN.
+- You can also sign up as a new volunteer, shelter or collection point, with your own name and PIN. A new place says which part of town it is in, and starts with nothing asked for and nothing in stock.
 - To be two people at once, such as a volunteer and a shelter, open two tabs and sign in as a different one in each.
 
 To open it from a phone on the same Wi-Fi, start the server with `--host 0.0.0.0` and go to `http://<laptop address>:8080`. Windows may ask to allow it through the firewall. Anyone on that Wi-Fi can then see the board, and changing anything still needs a PIN. On a laptop the page is plain HTTP, so only do this on Wi-Fi you trust.
@@ -100,12 +102,12 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-There are 144 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
+There are 153 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
 
 - [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
 - [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
 - [tests/test_more.py](tests/test_more.py): imitated DynamoDB conflicts, bad input, the API routes, and twelve people acting at once while shelters keep changing their needs.
-- [tests/test_sign_in.py](tests/test_sign_in.py): tokens that are forged, edited or out of date, every changing route refusing people who are not signed in or have the wrong role, lock-outs, sign-up and the organiser.
+- [tests/test_sign_in.py](tests/test_sign_in.py): tokens that are forged, edited or out of date, every changing route refusing people who are not signed in or have the wrong role, lock-outs, the organiser, and sign-up for volunteers, shelters and collection points, including a claim race and a change of plan at places that have just signed up.
 - [tests/test_roads_and_history.py](tests/test_roads_and_history.py): road distances, a board that reads no more records at the end of the night than at the start, and the full recount.
 
 After every step, the tests check the raw records against the rules: nothing lost, one run per bundle on the road, each shelter's count adding up, and the full recount agreeing with the board.
@@ -156,6 +158,8 @@ If a shelter needs fewer than a bundle holds, the volunteer claims only that man
 | Another volunteer tries to act on your run | Refused. Who you are comes from your sign-in, so writing someone else's name in the request changes nothing. |
 | Someone tries PIN after PIN | After five wrong PINs the account is locked for five minutes, even for the right PIN. |
 | Two people sign up with the same name at the same moment | One gets the name. The other is asked to add an initial. |
+| Two shelters, or two collection points, sign up with the same name at the same moment | One gets the name. The other is asked to add the street or the part of town. |
+| A shelter or collection point signs up in the middle of the night | It is on the board at once, with a position, so "nearest other shelter" and "next best bundle" include it. |
 | Someone keeps using a sign-in from before a reset | Refused, and the page asks them to sign in again. |
 | Real DynamoDB cancels a write because two transactions collided | Read again and retry for up to 8 seconds, then say the board is busy. Nothing is half-written. |
 
@@ -174,7 +178,8 @@ The board is public. Every change needs a sign-in, and the API works out who you
 - Five wrong PINs in a row lock that account for five minutes, so a short PIN cannot simply be tried until one fits. A wrong PIN and an unknown name get the same answer.
 - Signing in gives a token that lasts 12 hours. It is signed with HMAC-SHA256, using a secret only the Lambda functions have. It is also tied to the account, so it stops working when the account is removed or its PIN changes. A reset signs everyone out.
 - The page keeps the token for that browser tab only, and forgets the PIN as soon as it has been sent.
-- New volunteers sign up on the Sign in screen. If the organiser sets a join code, they need that too.
+- New volunteers, shelters and collection points sign up on the Sign in screen. If the organiser sets a join code, they all need it.
+- A place that signs up chooses its part of town from a list, and is put at the middle of that part. Its ID comes from its name, so a name can be taken only once.
 - One sign-in opens one dashboard. A volunteer's token cannot change a shelter's needs or add donations, a shelter's token cannot claim or add donations, and so on: the API answers 403, whatever the page shows.
 
 The code is in [backend/auth.py](backend/auth.py) and uses only Python's standard library.
@@ -202,17 +207,19 @@ In the sample city a road is between 1.15 and 2.06 times the straight line, so t
 | DynamoDB | Holds every record and decides who wins a claim |
 | Lambda (Python 3.13) | One function per action: [backend/handlers.py](backend/handlers.py) |
 | API Gateway (HTTP API) | Gives the page an address to call, and limits the request rate |
-| Amplify Hosting | Would serve the [frontend](frontend) folder |
+| Amplify Hosting | Serves the [frontend](frontend) folder |
 | AWS SAM | Describes the table, API and functions in [template.yaml](template.yaml) |
 
 On a laptop, `sam local start-api` runs the same functions in Lambda's own container image, with DynamoDB Local as the database. [local/server.py](local/server.py) is a quicker way to run them without SAM: it reads its routes and table from `template.yaml` and calls the same handlers.
 
-**This has not been deployed.** The template passes `sam validate --lint`, builds with `sam build`, and runs with `sam local start-api`. To deploy, with your own AWS account and SAM CLI installed:
+**It is deployed.** The page is on Amplify Hosting at https://blanket-run-tsi0qj.amplify.app and calls the API in `ap-south-1`. On every push to `main`, [.github/workflows/pipeline.yaml](.github/workflows/pipeline.yaml) runs the tests, builds and packages with SAM, deploys a testing stack, checks that stack's board and its CORS answer, and then deploys the production stack.
+
+To deploy a copy of your own, with your own AWS account and SAM CLI installed:
 
 1. `sam build`, then `sam deploy --guided`. It asks for:
    - `SessionSecret`: a long random string, 32 characters or more, that signs the sign-in tokens. Do not reuse the one in `local/sam-env.json`.
    - `OrganiserPin`: 8 characters or more.
-   - `JoinCode`: optional. If set, new volunteers must type it to sign up.
+   - `JoinCode`: optional. If set, new volunteers, shelters and collection points must type it to sign up.
    - `DemoMode`: `true` if you want the sample night. The page then shows the sample PIN.
 2. Put the `ApiUrl` it prints into `frontend/config.js`.
 3. Upload the contents of the `frontend` folder to Amplify Hosting. The page is plain files: there is no `package.json` and nothing to build. If you connect the repository instead of uploading, set the root directory to `frontend` and leave the install and build commands empty.
@@ -221,18 +228,19 @@ On a laptop, `sam local start-api` runs the same functions in Lambda's own conta
 6. Run the check described under Known limits.
 7. Run `sam delete` when you no longer need it.
 
-A stack without `DemoMode` starts with no shelters and no collection points. Volunteers can sign up, but there is no screen yet for adding places.
+A stack without `DemoMode` starts with no shelters and no collection points. They sign up on the Sign in screen, as volunteers do.
 
 ## Known limits
 
-- **It has not run on real AWS yet.** DynamoDB Local never cancels a transaction because two of them collided, and real DynamoDB does. Our retry test imitates those conflicts, so the retry has not been seen against the real thing. [local/aws_check.py](local/aws_check.py) is ready for that: with AWS credentials it makes its own table, runs the claim races, prints how many real conflicts were retried, and deletes the table.
+- **The retry has not been watched against real DynamoDB.** The app runs on AWS, but DynamoDB Local never cancels a transaction because two of them collided, and real DynamoDB does. Our retry test imitates those conflicts, and nobody has yet raced a crowd against the deployed table to see the real ones. [local/aws_check.py](local/aws_check.py) is ready for that: with AWS credentials it makes its own table, runs the claim races, prints how many real conflicts were retried, and deletes the table.
 
   ```powershell
   .\.venv\Scripts\python local\aws_check.py --region ap-south-1
   ```
 
 - **Sign-in is our own, not Amazon Cognito.** It is short enough to read in one sitting, but a real drive should use a managed service. The signing secret is a stack parameter, not a Secrets Manager secret. There is no screen to change or recover a PIN. Someone who knows a volunteer's name can keep them locked out, five minutes at a time, by typing wrong PINs.
-- **No screen for adding shelters or collection points**, or for giving them PINs. They come from the sample data.
+- **Nobody checks a place that signs up.** The join code is the only gate. There is no screen for the organiser to approve, rename or remove a shelter or collection point, and a reset of the sample data removes the ones that signed up.
+- **A place that signs up has a rough position.** It is the middle of the part of town it chose, from a fixed list of nine parts of Lucknow, and its distances are straight lines.
 - Road distances exist only for places that have been measured. They are distances, not travel times, and know nothing about traffic.
 - Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
 - When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.

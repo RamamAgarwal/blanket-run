@@ -9,6 +9,7 @@ import pytest
 import auth
 import demo_data
 import template
+from catalogue import AREAS
 from conftest import ORGANISER, ORGANISER_PIN, SECRET, TABLE, point, shelter, signed_in, tap, volunteer
 
 WHO = {"sub": "vol-zoya", "role": "volunteer", "name": "Zoya"}
@@ -51,7 +52,7 @@ def test_a_pin_is_stored_as_a_salted_hash(world):
 
 # --------------------------------------------------------- who may do what
 
-CHANGES = [(method, pattern, name) for method, pattern, name in template.routes() if name not in ("get_board", "login", "sign_up")]
+CHANGES = [(method, pattern, name) for method, pattern, name in template.routes() if name not in ("get_board", "login", "sign_up", "sign_up_shelter", "sign_up_point")]
 
 
 def test_every_change_needs_a_sign_in(call, world):
@@ -253,6 +254,150 @@ def test_a_join_code_keeps_strangers_out(call, world, monkeypatch):
 
 
 # ---------------------------------------------------- the organiser and the reset
+
+
+# ---------------------------------------------------------- signing up a place
+
+HALL = {"name": "Station Road Hall", "area": "Charbagh", "pin": "8765"}
+STALL = {"name": "Kaiserbagh Tea Stall", "area": "Hazratganj", "pin": "4321"}
+
+
+def test_a_new_collection_point_and_a_new_shelter_join_and_a_bundle_goes_between_them(call, world):
+    status, stall = call("POST", "/points", {**STALL, "name": "  Kaiserbagh   Tea Stall "})
+    assert status == 200
+    assert (stall["account_id"], stall["role"], stall["name"]) == ("point-kaiserbaghteastall", "point", "Kaiserbagh Tea Stall")
+    status, hall = call("POST", "/shelters", HALL)
+    assert status == 200 and (hall["account_id"], hall["role"]) == ("shelter-stationroadhall", "shelter")
+
+    board = call("GET", "/board")[1]
+    assert board["areas"] == sorted(AREAS)
+    on_board = next(p for p in board["points"] if p["sk"] == stall["account_id"])
+    assert (on_board["name"], on_board["area"], on_board["lat"], on_board["lng"]) == ("Kaiserbagh Tea Stall", "Hazratganj", *AREAS["Hazratganj"])
+    assert any(s["sk"] == hall["account_id"] and s["area"] == "Charbagh" for s in board["shelters"])
+    assert [e["text"] for e in board["events"][:2]] == ["joined as a shelter in Charbagh", "joined as a collection point in Hazratganj"]
+    assert "8765" not in json.dumps(board) and "hash" not in json.dumps(board)
+
+    status, given = call("POST", "/donations", {"item": "blanket", "size": "single", "quantity": 5, "request_id": tap()}, token=stall["token"])
+    assert status == 200
+    assert call("POST", "/needs", {"item": "blanket", "size": "single", "needed": 5, "request_id": tap()}, token=hall["token"])[0] == 200
+    [bundle] = given["bundle_ids"]
+    status, run = call("POST", "/runs", {"bundle_id": bundle, "shelter_id": hall["account_id"], "request_id": tap()}, volunteer("v1"))
+    assert status == 200
+    assert call("POST", f"/runs/{run['run_id']}/pickup", {"version": 1, "request_id": tap()}, volunteer("v1"))[0] == 200
+    assert call("POST", f"/runs/{run['run_id']}/deliver", {"version": 2, "quantity": 5, "request_id": tap()}, volunteer("v1"))[0] == 200
+    assert world.need(hall["account_id"])["delivered"] == 5
+
+    # The PIN chosen at sign-up is the way back in, and nothing else is.
+    assert call("POST", "/login", {"account_id": hall["account_id"], "pin": "8765"})[1]["role"] == "shelter"
+    assert call("POST", "/login", {"account_id": hall["account_id"], "pin": "4321"})[0] == 401
+    assert call("POST", "/login", {"account_id": stall["account_id"], "pin": "4321"})[1]["role"] == "point"
+    world.audit()
+
+
+def test_a_place_that_signed_up_can_only_do_its_own_job(call, world):
+    hall = call("POST", "/shelters", HALL)[1]
+    stall = call("POST", "/points", STALL)[1]
+    gift = {"item": "blanket", "size": "single", "quantity": 5, "request_id": tap()}
+    ask = {"item": "blanket", "size": "single", "needed": 5, "request_id": tap()}
+    assert call("POST", "/donations", gift, token=hall["token"])[1]["error"] == "WRONG_ROLE"
+    assert call("POST", "/needs", ask, token=stall["token"])[1]["error"] == "WRONG_ROLE"
+    assert call("POST", "/needs", {**ask, "shelter_id": "home"}, token=hall["token"])[1]["error"] == "NOT_YOURS"
+    assert call("POST", "/donations", {**gift, "point_id": "point"}, token=stall["token"])[1]["error"] == "NOT_YOURS"
+    assert call("POST", "/runs", {"bundle_id": "x", "shelter_id": "home", "request_id": tap()}, token=hall["token"])[1]["error"] == "WRONG_ROLE"
+    assert world.board()["totals"]["donated"] == 0 and world.need("home") is None
+
+
+def test_a_place_name_can_only_be_taken_once(call, world):
+    assert call("POST", "/shelters", HALL)[0] == 200
+    status, no = call("POST", "/shelters", {"name": "station-road HALL", "area": "Chowk", "pin": "0000"})
+    assert (status, no["error"]) == (409, "NAME_TAKEN")
+    assert call("POST", "/login", {"account_id": "shelter-stationroadhall", "pin": "0000"})[0] == 401  # the first PIN stands
+    # A shelter that was on the board already has an ID of its own, and its name is taken as well.
+    status, no = call("POST", "/shelters", {"name": "HOME", "area": "Chowk", "pin": "0000"})
+    assert (status, no["error"]) == (409, "NAME_TAKEN")
+    # A collection point may share a name with a shelter: they are told apart everywhere.
+    assert call("POST", "/points", {**HALL, "pin": "1111"})[1]["account_id"] == "point-stationroadhall"
+    assert len(world._list("SHELTER")) == 4 and len(world._list("POINT")) == 2
+
+
+def test_two_shelters_signing_up_with_one_name_at_the_same_moment(call, world):
+    with ThreadPoolExecutor(6) as pool:
+        answers = list(pool.map(lambda n: call("POST", "/shelters", {**HALL, "pin": f"{4000 + n}"}), range(6)))
+    assert sorted(status for status, _ in answers) == [200, 409, 409, 409, 409, 409]
+    assert len([s for s in world._list("SHELTER") if s["name"] == "Station Road Hall"]) == 1
+    [winner] = [body for status, body in answers if status == 200]
+    assert call("POST", "/needs", {"item": "blanket", "size": "single", "needed": 5, "request_id": tap()}, token=winner["token"])[0] == 200
+
+
+def test_bad_place_names_areas_and_pins_are_refused(call, world):
+    bad = [
+        {"name": "St"}, {"name": ""}, {"name": "!!!!"}, {"name": "x" * 41}, {"name": None}, {"name": ["Hall"]}, {"name": 12345},
+        {"area": "Atlantis"}, {"area": ""}, {"area": None}, {"area": ["Chowk"]}, {"area": {"Chowk": 1}}, {"area": "chowk"},
+        {"pin": "123"}, {"pin": "abcd"}, {"pin": "1" * 13}, {"pin": 8765}, {"pin": None},
+    ]
+    for path in ("/shelters", "/points"):
+        for wrong in bad:
+            status, no = call("POST", path, {**HALL, **wrong})
+            assert (status, no["error"]) == (400, "BAD_REQUEST"), wrong
+        assert call("POST", path, {})[0] == 400
+    assert len(world._list("SHELTER")) == 3 and len(world._list("POINT")) == 1 and not world._list("EVENT")
+
+
+def test_a_join_code_keeps_strangers_from_adding_places(call, world, monkeypatch):
+    monkeypatch.setenv("JOIN_CODE", "warm-hands")
+    for path in ("/shelters", "/points"):
+        for bad in ({}, {"join_code": "cold-hands"}, {"join_code": ["warm-hands"]}):
+            status, no = call("POST", path, {**HALL, **bad})
+            assert (status, no["error"]) == (403, "WRONG_CODE")
+        assert call("POST", path, {**HALL, "join_code": " warm-hands "})[0] == 200
+
+
+def test_a_race_and_a_change_of_plan_work_the_same_at_places_that_signed_up(call, world):
+    """A place that signed up has a position, so "next best" and "nearest other shelter" still work."""
+    stall = call("POST", "/points", STALL)[1]["account_id"]
+    hall = call("POST", "/shelters", HALL)[1]["account_id"]
+    annexe = call("POST", "/shelters", {"name": "Old City Annexe", "area": "Chowk", "pin": "2468"})[1]["account_id"]
+    one, two = world.donate(stall, "blanket", "single", 10, tap())["bundle_ids"]
+    world.set_need(hall, "blanket", "single", 10, tap())
+    world.set_need(annexe, "blanket", "single", 5, tap())
+
+    # Two volunteers ask for the same bundle. One gets it; the other is offered the one beside it.
+    wants = {"bundle_id": one, "shelter_id": hall}
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(lambda v: call("POST", "/runs", {**wants, "request_id": tap()}, volunteer(v)), ("v1", "v2")))
+    assert sorted(status for status, _ in answers) == [200, 409]
+    [won], [lost] = ([b for s, b in answers if s == 200], [b for s, b in answers if s == 409])
+    assert lost["error"] == "ALREADY_CLAIMED"
+    assert (lost["next_best"]["bundle_id"], lost["next_best"]["shelter_id"]) == (two, hall)
+    world.audit()
+
+    # The shelter then needs nothing. The run on its way is flagged and pointed at the other new shelter.
+    winner = world.run(won["run_id"])["volunteer_id"]
+    world.pick_up(won["run_id"], winner, 1, tap())
+    world.set_need(hall, "blanket", "single", 0, tap())
+    offer = world.on_board(won["run_id"])["flag"]["offer"]
+    assert (offer["shelter_id"], offer["quantity"], offer["by_road"]) == (annexe, 5, False) and 3 < offer["km"] < 6
+    body = {"version": 2, "shelter_id": annexe, "request_id": tap()}
+    assert call("POST", f"/runs/{won['run_id']}/reroute", body, volunteer(winner))[0] == 200
+    assert call("POST", f"/runs/{won['run_id']}/deliver", {"version": 3, "quantity": 5, "request_id": tap()}, volunteer(winner))[0] == 200
+    assert world.need(annexe)["delivered"] == 5
+    world.audit()
+
+
+def test_the_sample_pin_is_shown_only_once_the_sample_night_is_loaded(call, world, monkeypatch):
+    monkeypatch.setenv("DEMO_MODE", "true")
+    before = call("GET", "/board")[1]
+    assert before["demo_mode"] is True and before["demo"] is None
+    demo_data.load(world)
+    assert call("GET", "/board")[1]["demo"]["pin"] == demo_data.PIN
+
+
+def test_a_reset_takes_away_places_that_signed_up(sample, world):
+    hall = sample("POST", "/shelters", HALL)[1]
+    assert sample("POST", "/demo/reset", {}, ORGANISER)[0] == 200
+    assert all(s["sk"] != hall["account_id"] for s in world._list("SHELTER"))
+    ask = {"item": "blanket", "size": "single", "needed": 5, "request_id": tap()}
+    assert sample("POST", "/needs", ask, token=hall["token"])[0] == 401  # its sign-in went with it
 
 
 def test_only_the_organiser_can_reset_the_sample_data(sample, world):
