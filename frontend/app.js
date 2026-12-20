@@ -512,12 +512,18 @@ function boardScreen() {
         shelters.map(shelterNeeds)),
       h("section.panel", h("h2", "On the road"),
         h("div.place", runs.length
-          ? h("ul.lines", runs.map((r) => h("li",
-              h("div.split", h("b", r.volunteer_name), h("span.quiet", roadStatus(r))),
-              h("span", r.status === "returning"
-                ? `${sentence(count(r.quantity, r.item, r.size))} left over from ${shelter(r.from_shelter_id).name}, still with the volunteer`
-                : `${sentence(count(r.quantity, r.item, r.size))} from ${point(r.point_id).name} to ${shelter(r.shelter_id).name}`),
-              r.flag && h("span.quiet", "The shelter needs less now. Waiting for the volunteer to choose."))))
+          ? h("ul.lines", byRider(runs).map((theirs) => {
+              // Each rider is named once. Bundles making the same trip are added up into one line.
+              const trips = sameTrip(theirs);
+              const changed = (trip) => trip[0].flag && h("span.quiet", "The shelter needs less now. Waiting for the volunteer to choose.");
+              return h("li",
+                h("div.split", h("b", theirs[0].volunteer_name),
+                  h("span.quiet", trips.length === 1 ? tripStatus(trips[0]) : `${theirs.length} bundles`)),
+                trips.length === 1
+                  ? [h("span", tripText(trips[0])), changed(trips[0])]
+                  : h("ul.trips", trips.map((trip) =>
+                      h("li", h("span", tripText(trip)), h("span.quiet", sentence(tripStatus(trip))), changed(trip)))));
+            }))
           : h("p.quiet", "Nobody is carrying anything right now.")),
         h("h2", "Latest"),
         h("div.place", events.length
@@ -526,10 +532,40 @@ function boardScreen() {
   ];
 }
 
-function roadStatus(r) {
-  if (r.status === "claimed") return `must pick up by ${time(r.expires_at)}`;
+/** Runs gathered by who is carrying them, in the order given: [[run, run], [run]]. */
+function byRider(runs) {
+  const riders = new Map();
+  for (const r of runs) riders.set(r.volunteer_id, [...(riders.get(r.volunteer_id) || []), r]);
+  return [...riders.values()];
+}
+
+/** One rider's runs, gathered where they are the same trip: same thing, same places, same stage. */
+function sameTrip(runs) {
+  const trips = new Map();
+  for (const r of runs) {
+    const key = [r.status, r.item, r.size, r.point_id, r.shelter_id, r.from_shelter_id, Boolean(r.flag)].join("|");
+    trips.set(key, [...(trips.get(key) || []), r]);
+  }
+  return [...trips.values()];
+}
+
+function tripText(trip) {
+  const [r] = trip;
+  const total = trip.reduce((sum, x) => sum + x.quantity, 0);
+  const what = sentence(count(total, r.item, r.size)) + (trip.length > 1 ? ` in ${trip.length} bundles` : "");
+  return r.status === "returning"
+    ? `${what} left over from ${shelter(r.from_shelter_id).name}, still with the volunteer`
+    : `${what} from ${point(r.point_id).name} to ${shelter(r.shelter_id).name}`;
+}
+
+function tripStatus(trip) {
+  const [r] = trip;
+  if (r.status === "claimed") return `must pick up by ${time(Math.min(...trip.map((x) => x.expires_at)))}`; // the first to run out
   if (r.status === "returning") return "left over";
-  return r.picked_up_at ? `picked up at ${time(r.picked_up_at)}` : "picked up";
+  const times = trip.map((x) => x.picked_up_at).filter(Boolean);
+  if (!times.length) return "picked up";
+  const [first, last] = [time(Math.min(...times)), time(Math.max(...times))];
+  return first === last ? `picked up at ${first}` : `picked up from ${first} to ${last}`;
 }
 
 function stockSum() {
@@ -789,6 +825,13 @@ function needEditor(n, save) {
       : changed && coming > 0 && extra > 0 && h("p.quiet", `${coming} are on the way, so ${Math.min(extra, coming)} will be sent elsewhere.`));
 }
 
+/** Runs listed under the rider carrying them, one line for each, since each bundle has its own tag. */
+function riderList(runs, line) {
+  return h("ul.lines", byRider(runs).map((theirs) => h("li",
+    h("div.split", h("b", theirs[0].volunteer_name), theirs.length > 1 && h("span.quiet", `${theirs.length} bundles`)),
+    h("ul.trips", theirs.map((r) => h("li", line(r)))))));
+}
+
 // -------------------------------------------------- screen: Collection point
 
 function pointScreen() {
@@ -827,13 +870,13 @@ function pointScreen() {
     h("div.columns",
       h("section.panel", h("h2", "Hand over to"),
         h("div.place", waiting.length
-          ? h("ul.lines", waiting.map((r) => h("li", h("div.split", h("b", r.volunteer_name), tag(r.bundle_id)),
-              h("span", `${sentence(count(r.quantity, r.item, r.size))}, coming before ${time(r.expires_at)}`),
-              r.left_tag && h("span.quiet", `Only ${r.quantity} out of this bundle. Write ${r.left_tag} on the other ${r.left_quantity} and keep them.`))))
+          ? riderList(waiting, (r) => [
+              h("div.split", h("span", `${sentence(count(r.quantity, r.item, r.size))}, coming before ${time(r.expires_at)}`), tag(r.bundle_id)),
+              r.left_tag && h("span.quiet", `Only ${r.quantity} out of this bundle. Write ${r.left_tag} on the other ${r.left_quantity} and keep them.`)])
           : h("p.quiet", "No volunteer is on the way to you right now.")),
         comingBack.length > 0 && [h("h2", "May come back"),
-          h("div.place", h("ul.lines", comingBack.map((r) => h("li", h("div.split", h("b", r.volunteer_name), tag(r.bundle_id)),
-            h("span", `${sentence(count(r.quantity, r.item, r.size))} left over from a delivery`)))))]),
+          h("div.place", riderList(comingBack, (r) =>
+            h("div.split", h("span", `${sentence(count(r.quantity, r.item, r.size))} left over from a delivery`), tag(r.bundle_id))))]),
       h("section.panel", h("h2", "In stock here"),
         h("div.place", here.length
           ? h("ul.lines", alike(here).map((g) => h("li", h("div.split", h("span", sentence(kind(g[0].item, g[0].size))),

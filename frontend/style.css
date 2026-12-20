@@ -144,6 +144,9 @@ label > * { color: var(--ink); font-size: 1rem; }
 .lines > li:first-child { border-top: 0; padding-top: 0; }
 .lines > li:last-child { padding-bottom: 0; }
 .split { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; }
+/* One rider's trips, under their name. */
+.trips { display: grid; gap: .55rem; }
+.trips > li { display: grid; gap: .15rem; }
 .bar { display: flex; height: .5rem; background: var(--line); }
 .tag { font-family: ui-monospace, Consolas, monospace; font-size: .85rem; border: 1px dashed var(--soft); padding: .05rem .4rem; white-space: nowrap; }
 .roles { display: grid; gap: .75rem; }
