@@ -250,25 +250,6 @@ To deploy a copy of your own, with your own AWS account and SAM CLI installed:
 
 A stack without `DemoMode` starts with no shelters and no collection points. They sign up on the Sign in screen, as volunteers do.
 
-## Known limits
-
-- **The retry has not been watched against real DynamoDB.** The app runs on AWS, but DynamoDB Local never cancels a transaction because two of them collided, and real DynamoDB does. Our retry test imitates those conflicts, and nobody has yet raced a crowd against the deployed table to see the real ones. [local/aws_check.py](local/aws_check.py) is ready for that: with AWS credentials it makes its own table, runs the claim races, prints how many real conflicts were retried, and deletes the table.
-
-  ```powershell
-  .\.venv\Scripts\python local\aws_check.py --region ap-south-1
-  ```
-
-- **Sign-in is our own, not Amazon Cognito.** It is short enough to read in one sitting, but a real drive should use a managed service. The signing secret is a stack parameter, not a Secrets Manager secret. There is no screen to change or recover a PIN. Someone who knows a volunteer's name can keep them locked out, five minutes at a time, by typing wrong PINs.
-- **Nobody checks a place that signs up.** The join code is the only gate. There is no screen for the organiser to approve, rename or remove a shelter or collection point, and a reset of the sample data removes the ones that signed up.
-- **A place that signs up has a rough position.** It is the middle of the part of town it chose, from a fixed list of nine parts of Lucknow, and its distances are straight lines.
-- Road distances exist only for places that have been measured. They are distances, not travel times, and know nothing about traffic.
-- **A volunteer's route goes by distance and nothing else.** It does not know the traffic, how much one volunteer can carry at once, or which claim runs out first. It shows each claim's deadline beside its stop, so the volunteer can judge. Away from any collection point or shelter, the leg from the volunteer's own position is a straight line, while the legs after it are by road.
-- **The route has not been ridden on a phone.** The location was tested in a browser against an imitation of the location service that gave every answer a real one can, and against a real browser that refuses. Nobody has yet carried it round Lucknow.
-- Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
-- When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.
-- The board reads every live record on each refresh, and the page refreshes every 4 seconds. That suits one city's night. A much larger drive would need paging or pushed updates.
-- The demo container has nothing that limits how fast requests may come. On AWS that is API Gateway's job.
-
 ## Credits
 
 Data and tools from other people:
