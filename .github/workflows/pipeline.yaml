@@ -55,8 +55,10 @@ jobs:
       - name: Run automated tests
         run: python -m pytest -v
 
+  # The jobs from here on deploy to AWS, with roles and secrets that belong to one
+  # repository. In a copy or a fork they are skipped, and only the tests run.
   build-and-package:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'harshbansal120-cell/blanket-run'
     needs: [test]
     runs-on: ubuntu-latest
     steps:
@@ -111,7 +113,7 @@ jobs:
           path: packaged-prod.yaml
 
   deploy-testing:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'harshbansal120-cell/blanket-run'
     needs: [build-and-package]
     runs-on: ubuntu-latest
     env:
@@ -143,7 +145,7 @@ jobs:
           sam deploy --stack-name ${TESTING_STACK_NAME} --template packaged-testing.yaml --capabilities CAPABILITY_IAM --region ${TESTING_REGION} --s3-bucket ${TESTING_ARTIFACTS_BUCKET} --no-fail-on-empty-changeset --role-arn ${TESTING_CLOUDFORMATION_EXECUTION_ROLE} --parameter-overrides "ParameterKey=DemoMode,ParameterValue=true" "ParameterKey=SessionSecret,ParameterValue=${SESSION_SECRET}" "ParameterKey=OrganiserPin,ParameterValue=${ORGANISER_PIN}" "ParameterKey=JoinCode,ParameterValue=${JOIN_CODE}" "ParameterKey=WebOrigin,ParameterValue=${WEB_ORIGIN}"
 
   integration-test:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'harshbansal120-cell/blanket-run'
     needs: [deploy-testing]
     runs-on: ubuntu-latest
     steps:
@@ -169,7 +171,7 @@ jobs:
           jq -e '.demo_mode == true and (.catalogue | type == "object")' board.json >/dev/null
 
   deploy-prod:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'harshbansal120-cell/blanket-run'
     needs: [integration-test]
     runs-on: ubuntu-latest
     env:
