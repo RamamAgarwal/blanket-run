@@ -162,6 +162,19 @@ label > * { color: var(--ink); font-size: 1rem; }
 .steps .past { border-color: var(--road); color: var(--ink); }
 .steps [aria-current] { font-weight: 600; }
 .change { background: var(--warn); color: var(--warn-ink); padding: 1rem; display: grid; gap: .7rem; }
+/* The volunteer's stops, in the order to visit them. */
+.way { background: var(--sheet); padding: 1.25rem; display: grid; gap: 1rem; border-top: 6px solid var(--stock); }
+.stops { list-style: none; margin: 0; padding: 0; }
+.stops > li { position: relative; display: grid; gap: .35rem; padding: .8rem 0 .8rem 2.6rem; border-top: 1px solid var(--line); }
+.stops > li:last-child { padding-bottom: 0; }
+.stops .n {
+  position: absolute; left: 0; top: .7rem; width: 1.8rem; height: 1.8rem; display: grid; place-items: center;
+  border: 2px solid var(--stock); border-radius: 50%; font: 600 .95rem/1 var(--display);
+}
+.stops .split { flex-wrap: wrap; gap: .1rem 1rem; }
+.todo { display: grid; gap: .3rem; }
+.todo > li { display: flex; flex-wrap: wrap; gap: .3rem .6rem; align-items: baseline; }
+.todo .row { gap: .35rem; }
 .change button:not(.main) { border-color: currentColor; }
 
 @media (min-width: 46rem) {

@@ -9,7 +9,7 @@ Built for [Winter Hacks](https://www.wemakedevs.org/aws/winter) by WeMakeDevs wi
 | Screen | Who sees it | What they do |
 |---|---|---|
 | Board | Everyone, no sign-in | See stock, needs, who is carrying what, and the stock sum |
-| My run | A volunteer, signed in with their name and PIN | Claim a bundle or part of one, pick it up, accept a change of plan, deliver, deal with leftovers |
+| My run | A volunteer, signed in with their name and PIN | Claim a bundle or part of one, see their stops in the shortest order from where they are, pick up, accept a change of plan, deliver, deal with leftovers |
 | My shelter | A shelter contact, signed in with the shelter's PIN | Raise or lower what they need |
 | My collection point | A coordinator, signed in with the point's PIN | Add donations, which are packed into bundles of 5, and recount every record |
 
@@ -102,13 +102,14 @@ docker compose up -d
 .\.venv\Scripts\python -m pytest -v
 ```
 
-There are 153 tests. They run against a real DynamoDB Local, in a separate table, and take about three minutes.
+There are 154 tests. They run against a real DynamoDB Local, in a separate table, and take three to four minutes.
 
 - [tests/test_plan.py](tests/test_plan.py): the nine tests from our plan, including 50 volunteers claiming one bundle at the same moment.
 - [tests/test_corner_cases.py](tests/test_corner_cases.py): one test for each awkward moment in the table below.
 - [tests/test_more.py](tests/test_more.py): imitated DynamoDB conflicts, bad input, the API routes, and twelve people acting at once while shelters keep changing their needs.
 - [tests/test_sign_in.py](tests/test_sign_in.py): tokens that are forged, edited or out of date, every changing route refusing people who are not signed in or have the wrong role, lock-outs, the organiser, and sign-up for volunteers, shelters and collection points, including a claim race and a change of plan at places that have just signed up.
 - [tests/test_roads_and_history.py](tests/test_roads_and_history.py): road distances, a board that reads no more records at the end of the night than at the start, and the full recount.
+- [tests/test_route.py](tests/test_route.py): runs the 44 JavaScript tests in [tests/route.test.js](tests/route.test.js) for the volunteer's route, described below. They check the order against every possible order in 600 random towns, and cover every kind of run, one-way roads, places with no position, and every answer a browser's location service can give. This needs Node.js 18 or newer and installs nothing. Without Node.js, pytest skips it and says so. On their own: `node --test tests/route.test.js`.
 
 After every step, the tests check the raw records against the rules: nothing lost, one run per bundle on the road, each shelter's count adding up, and the full recount agreeing with the board.
 
@@ -200,6 +201,25 @@ Distances between the sample places are driving distances. [local/roads.py](loca
 
 In the sample city a road is between 1.15 and 2.06 times the straight line, so the nearest shelter on the map is not always the nearest to drive to. Suggestions use the road figure. For a place with no measured distance, the app falls back to a straight line and says "in a straight line".
 
+## A volunteer's route
+
+On My run a volunteer says where they are: either the device's own location, or a collection point or shelter chosen from a list. The page then does three things.
+
+- It lists every stop left on their bundles in the shortest order from there, with the distance of each leg, the total, and the time each claim runs out.
+- It puts their bundles' cards in that order, with anything waiting for a choice first.
+- It lists the collection points that have stock nearest first.
+
+The order is worked out in the browser, by [frontend/route.js](frontend/route.js). The API is not involved, and no routing service is called.
+
+- A bundle is collected before it is handed over. Bundles for the same place are one stop.
+- A bundle that is waiting for the volunteer's choice, after a change of plan or with leftovers that another shelter could take, is left out and the page says so. It joins the order once they choose.
+- With up to 12 places, every possible order is weighed, using the Held-Karp method, so the order shown is the shortest by the distances shown. With more, the page goes to the nearest allowed stop each time, and says that the order may not be the shortest.
+- Of two equally short orders, it takes the one whose next stop is nearer.
+
+Legs between places use the road figure where one has been measured. From the volunteer's own position a leg is a straight line. Within 150 m of a collection point or shelter, the volunteer is taken to be at it, and its measured roads are used. A place chosen from the list moves on by itself when the volunteer marks a bundle picked up, handed over or brought back there.
+
+The location stays in the browser. It is not sent to the API and it is not stored. Only the choice, "my location" or which place, is kept for the tab. The page follows the device only while My run is open, and stops when the volunteer signs out. If the browser refuses, finds nothing, takes too long, or gives a reading that is rough or old, the page says which, and the list of places still works.
+
 ## Where AWS fits
 
 | Service | Job |
@@ -242,6 +262,8 @@ A stack without `DemoMode` starts with no shelters and no collection points. The
 - **Nobody checks a place that signs up.** The join code is the only gate. There is no screen for the organiser to approve, rename or remove a shelter or collection point, and a reset of the sample data removes the ones that signed up.
 - **A place that signs up has a rough position.** It is the middle of the part of town it chose, from a fixed list of nine parts of Lucknow, and its distances are straight lines.
 - Road distances exist only for places that have been measured. They are distances, not travel times, and know nothing about traffic.
+- **A volunteer's route goes by distance and nothing else.** It does not know the traffic, how much one volunteer can carry at once, or which claim runs out first. It shows each claim's deadline beside its stop, so the volunteer can judge. Away from any collection point or shelter, the leg from the volunteer's own position is a straight line, while the legs after it are by road.
+- **The route has not been ridden on a phone.** The location was tested in a browser against an imitation of the location service that gave every answer a real one can, and against a real browser that refuses. Nobody has yet carried it round Lucknow.
 - Nothing times out a bundle after it has been picked up. If a volunteer never delivers or returns it, it stays "on the road". The board shows when it was picked up, so a coordinator can chase it.
 - When a bundle is split, someone has to write the new tag on the part that was split off. The app says which tag, but cannot check that it was done.
 - The board reads every live record on each refresh, and the page refreshes every 4 seconds. That suits one city's night. A much larger drive would need paging or pushed updates.

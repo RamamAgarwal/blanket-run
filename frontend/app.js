@@ -83,6 +83,7 @@ function go(wanted) {
 /** Forget this tab's sign-in and show the form for the same kind of profile. */
 function signOut(key) {
   remember(key, null);
+  if (key === "run") forgetWhere();
   state.form.as = key;
   if (state.screen !== "board") go("signin");
 }
@@ -100,12 +101,9 @@ function kind(item, size, quantity = 0) {
 const count = (quantity, item, size) => `${quantity} ${kind(item, size, quantity)}`;
 const sentence = (text) => text[0].toUpperCase() + text.slice(1);
 
-function straightKm(a, b) {
-  const rad = (d) => (d * Math.PI) / 180;
-  const [la1, lo1, la2, lo2] = [a.lat, a.lng, b.lat, b.lng].map((v) => rad(Number(v)));
-  const s = Math.sin((la2 - la1) / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin((lo2 - lo1) / 2) ** 2;
-  return 6371 * 2 * Math.asin(Math.sqrt(s));
-}
+const straightKm = (a, b) => BlanketRoute.straightKm(a, b);
+const place = (id) => point(id) ?? shelter(id);
+const kmText = (km) => (km >= 100 ? Math.round(km).toLocaleString("en-IN") : km.toFixed(1)) + " km";
 
 /** How far from a to b: by road when that has been measured, otherwise a straight line. */
 function far(a, b) {
@@ -134,9 +132,13 @@ async function refresh({ force = false } = {}) {
     state.offline = true;
   }
   drawNav();
-  // Redraw only when something changed, and never under a finger or an open list.
+  drawIfChanged(force);
+}
+
+/** Redraw only when something changed, and never under a finger or an open list. */
+function drawIfChanged(force = false) {
   const { now, ...rest } = state.board || {};
-  const picture = JSON.stringify([rest, Math.floor(now / 60)]);
+  const picture = JSON.stringify([rest, Math.floor(now / 60), whereStamp()]);
   const editing = document.activeElement?.matches("main select, main input, #foot input");
   if (force || (picture !== lastDrawn && !editing && !pointerDown)) {
     lastDrawn = picture;
@@ -240,6 +242,7 @@ async function signIn(key, path, body) {
 
 function draw() {
   state.screen = allowed(state.screen); // in case the sign-in changed since the screen was opened
+  watchIfNeeded();
   drawNav();
   drawMain();
   drawAlerts();
@@ -627,22 +630,252 @@ async function claim(bundle_id, shelter_id, quantity) {
 function runScreen() {
   const me = state.me.run;
   const runs = myRuns();
+  const origin = start();
+  // With a start: the shortest way round the stops, the cards in that order, the nearest pickups first.
+  // Without one, everything stays in the order the board gave it.
+  const planned = origin && runs.length ? BlanketRoute.plan(runs, kmFrom(origin)) : null;
+  const cards = planned ? BlanketRoute.inPlanOrder(runs, planned) : runs;
+  const points = origin
+    ? BlanketRoute.nearestFirst(state.board.points.map((p) => p.sk), (id) => fromStart(origin, point(id)).km).map(point)
+    : state.board.points;
   return [
     h("div.panel",
       h("h1", runs.length ? `Your run, ${me.name}` : `Choose a bundle, ${me.name}`),
       signedIn("run")),
-    ...runs.map(runCard),
+    wherePanel(origin),
+    origin && runs.length > 0 && routePanel(origin, planned),
+    ...cards.map((r) => runCard(r, planned && stopsOf(r, planned))),
     h("section.panel",
       runs.length > 0 && h("h2", "Carry another bundle"),
-      h("p.quiet", `A claim holds the bundle for ${state.board.claim_minutes} minutes. If you have not picked it up by then, someone else can take it.`),
-      state.board.points.map((p) => claimList(p, me))),
+      h("p.quiet", `A claim holds the bundle for ${state.board.claim_minutes} minutes. If you have not picked it up by then, someone else can take it.` +
+        (origin && points.length > 1 ? " The nearest collection point to you is first." : "")),
+      points.map((p) => claimList(p, me, origin && fromStart(origin, p).text))),
   ];
 }
 
-function claimList(p, me) {
+// ---- where the volunteer is
+
+/* Where this volunteer is measuring from: the device's own location, or a place they chose.
+   A position never leaves this page: it is not sent to the API and not stored. Only the
+   choice ("device", or which place) is kept for the tab, so that a reload does not lose it. */
+const WHERE_KEY = "blanket-run-from";
+const STALE_MS = 2 * 60 * 1000; // a reading older than this is said to be old
+const FAR_KM = 60; // further than this from every place, the volunteer is probably not on the run
+const where = {
+  from: null, // null, "device", or the ID of a collection point or shelter
+  fix: null, // the reading the screen is drawn from: {lat, lng, accuracy}
+  heardAt: 0, // when the device last gave a usable reading, in ms
+  watch: null, // the browser's ID for the watch, while one is running
+  problem: null, // why the device gave nothing: "denied", "unavailable" or "timeout"
+  changes: 0, // counts every change above, so the screen is drawn again even when it changes back
+};
+const setWhere = (to) => Object.assign(where, to, { changes: where.changes + 1 });
+
+/** Can this page ask the browser where it is at all? Browsers only allow it over https or on localhost. */
+const canLocate = () => Boolean(navigator.geolocation) && window.isSecureContext !== false;
+const stale = () => where.from === "device" && where.fix !== null && Date.now() - where.heardAt > STALE_MS;
+/** Everything about the start that the screen shows, to tell when it needs drawing again. */
+const whereStamp = () => [where.changes, stale()];
+
+/** Choose where to measure from: "device", a place's ID, or null for nowhere. */
+function startFrom(from) {
+  stopWatching();
+  setWhere({ from, fix: null, heardAt: 0, problem: null });
+  try {
+    if (from) sessionStorage.setItem(WHERE_KEY, from);
+    else sessionStorage.removeItem(WHERE_KEY);
+  } catch { /* private mode */ }
+  draw();
+}
+
+/** The volunteer has just said they picked up, handed over or brought back at this place, so
+    that is where they are. A place they chose moves on to it. The device needs no telling. */
+function nowAt(id) {
+  if (!where.from || where.from === "device" || where.from === id || !place(id)) return;
+  setWhere({ from: id });
+  try { sessionStorage.setItem(WHERE_KEY, id); } catch { /* private mode */ }
+  drawIfChanged();
+}
+
+function forgetWhere() {
+  stopWatching();
+  setWhere({ from: null, fix: null, heardAt: 0, problem: null });
+  try { sessionStorage.removeItem(WHERE_KEY); } catch { /* private mode */ }
+}
+
+/** Follow the device only while My run is on show, so the location is not read for no reason. */
+function watchIfNeeded() {
+  if (where.from !== "device" || state.screen !== "run" || !state.me.run) return stopWatching();
+  if (where.watch !== null) return;
+  try {
+    where.watch = navigator.geolocation.watchPosition(onFix, onNoFix, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
+  } catch {
+    onNoFix({ code: 2 });
+  }
+}
+
+function stopWatching() {
+  if (where.watch === null) return;
+  try { navigator.geolocation.clearWatch(where.watch); } catch { /* nothing to stop */ }
+  where.watch = null;
+}
+
+function onFix(reading) {
+  if (where.from !== "device") return; // an answer that arrives after the volunteer chose something else
+  const fix = BlanketRoute.readFix(reading);
+  if (!fix) return onNoFix({ code: 2 });
+  const news = BlanketRoute.movedOn(where.fix, fix) || stale();
+  where.heardAt = Date.now();
+  if (!news) return; // a wobble, not a move: nothing on the screen would change
+  setWhere({ fix });
+  drawIfChanged();
+}
+
+function onNoFix(error) {
+  if (where.from !== "device") return;
+  // A reading lost for a moment is not worth a message: the last one stays, and is said to be old if this lasts.
+  if (error?.code !== 1 && where.fix) return;
+  stopWatching();
+  setWhere({ from: null, fix: null, heardAt: 0, problem: error?.code === 1 ? "denied" : error?.code === 3 ? "timeout" : "unavailable" });
+  if (error?.code === 1) { try { sessionStorage.removeItem(WHERE_KEY); } catch { /* private mode */ } }
+  drawIfChanged();
+}
+
+/** After a reload, go back to the start this tab had. The device is only asked again if it will not have to ask the volunteer. */
+function resumeWhere() {
+  let kept = null;
+  try { kept = sessionStorage.getItem(WHERE_KEY); } catch { /* private mode */ }
+  if (!kept || !state.me.run) return;
+  if (kept !== "device") { setWhere({ from: kept }); return; }
+  if (!canLocate()) return;
+  try {
+    navigator.permissions.query({ name: "geolocation" }).then((permission) => {
+      if (permission.state === "granted" && where.from === null && where.problem === null && state.me.run) { setWhere({ from: "device" }); draw(); }
+    }, () => {});
+  } catch { /* a browser that cannot say: the volunteer taps the button again */ }
+}
+
+/** Where distances are measured from, once the volunteer has said. Null until then.
+    {device, at, beside}: `at` is a position, and `beside` is the collection point or shelter
+    the volunteer is standing at, if any. From a place, the roads have been measured. */
+function start() {
+  if (where.from === "device") {
+    if (!where.fix) return null;
+    return { device: true, at: where.fix, beside: BlanketRoute.placeAt(where.fix, [...state.board.points, ...state.board.shelters]) };
+  }
+  const at = where.from && place(where.from);
+  return at ? { device: false, at, beside: at } : null;
+}
+
+/** How far a place is from the start: {km, text}. Away from any place it is a straight line. */
+function fromStart(origin, to) {
+  if (origin.beside?.sk === to.sk) return { km: 0, text: "you are here" };
+  if (origin.beside) {
+    const { km, text } = far(origin.beside, to);
+    return { km, text: Number.isFinite(km) ? `${text} from you` : "" };
+  }
+  const km = straightKm(origin.at, to);
+  return { km, text: Number.isFinite(km) ? `${kmText(km)} from you` : "" };
+}
+
+/** The measure the route is worked out with: by road between places where that is known. */
+const kmFrom = (origin) => (from, to) => {
+  const b = place(to);
+  if (!b) return NaN;
+  if (from === BlanketRoute.START) return fromStart(origin, b).km;
+  const a = place(from);
+  return a ? far(a, b).km : NaN;
+};
+
+function wherePanel(origin) {
+  const places = [...state.board.points, ...state.board.shelters];
+  const chosen = origin && !origin.device ? origin.at.sk : "";
+  const finding = where.from === "device" && !where.fix;
+  const nearest = origin?.device ? Math.min(...places.map((p) => straightKm(origin.at, p)).filter(Number.isFinite)) : 0;
+  const said = {
+    denied: "Your browser is not letting this page see your location. Allow location for this site in the browser's settings and tap Use my location again, or choose the place you are at.",
+    unavailable: "Your device could not find where you are. Try again, or choose the place you are at.",
+    timeout: "Finding where you are took too long. Try again, or choose the place you are at.",
+  };
+  return h("section.panel", { id: "where" },
+    h("h2", "Where are you now?"),
+    finding ? h("p", { role: "status" }, "Finding where you are. If your browser asks, choose Allow.")
+      : origin?.device && origin.beside ? h("p", `You are at ${origin.beside.name}. Distances from here are by road where the road has been measured. This follows you as you move.`)
+      : origin?.device ? h("p", "Measuring from where you are, in a straight line. This follows you as you move.")
+      : origin ? h("p", `Measuring from ${origin.at.name}, by road where the road has been measured. It moves on when you mark a bundle picked up, handed over or brought back. If you go anywhere else, change it here.`)
+      : where.problem ? h("p", { role: "status" }, said[where.problem])
+      : h("p", "Say where you are, and your stops and the bundles you could claim are put in order of distance from you."),
+    origin?.device && BlanketRoute.rough(origin.at) &&
+      h("p.quiet", `Your device only knows where you are to within about ${kmText(origin.at.accuracy / 1000)}, so short distances are rough.`),
+    origin?.device && stale() &&
+      h("p.quiet", `Your device has given no new reading since ${time(where.heardAt / 1000)}, so this may be out of date.`),
+    origin?.device && nearest > FAR_KM && nearest !== Infinity &&
+      h("p.quiet", `The nearest place on the board is ${kmText(nearest)} from you. If you are trying this from somewhere else, choose a place to start from instead.`),
+    !canLocate() && where.from !== "device" &&
+      h("p.quiet", window.isSecureContext === false
+        ? "A browser only shares a location with a page opened over https, so choose the place you are at."
+        : "This browser cannot share a location with this page, so choose the place you are at."),
+    h("div.row",
+      where.from === "device"
+        ? button("Stop using my location", () => startFrom(null), "", { id: "where-device" })
+        : canLocate() && button(where.problem && where.problem !== "denied" ? "Try again" : "Use my location", () => startFrom("device"), origin ? "" : "main", { id: "where-device" }),
+      places.length > 0 && chooser("where-place", canLocate() || where.from === "device" ? "Or the place you are at" : "The place you are at",
+        places.map((p) => [p.sk, `${p.name}, ${p.area}`]), chosen, (id) => startFrom(id || null), "No place chosen")),
+    h("p.quiet", "Your location is used on this device only. It is not sent to the board, and it is not kept."));
+}
+
+/** The stops in the order to visit them. `planned` is null when no order could be worked out. */
+function routePanel(origin, planned) {
+  if (!planned) {
+    return h("section.way", { id: "route" }, h("h2", "Your route"),
+      h("p", "Your stops could not be put in order, because a place on the board has no position. Your bundles are listed below as usual."));
+  }
+  const waiting = planned.undecided.filter((u) => u.why !== "unknown").length;
+  const choose = waiting > 0 && h("p", `${waiting === 1 ? "One bundle is" : `${waiting} bundles are`} not in this order yet: ` +
+    `${waiting === 1 ? "it is" : "they are"} waiting for your choice below.`);
+  if (!planned.order.length) return choose ? h("section.way", { id: "route" }, h("h2", "Your route"), choose) : null;
+
+  const measured = (a, b) => state.board.roads[a.sk + "|" + b.sk] !== undefined;
+  let allByRoad = true;
+  const stops = planned.order.map((stop, i) => {
+    const here = place(stop.place);
+    const first = i === 0;
+    const atIt = first && origin.beside?.sk === here.sk;
+    const byRoad = first ? Boolean(origin.beside) && measured(origin.beside, here) : measured(place(stop.from), here);
+    if (!atIt && !byRoad) allByRoad = false;
+    const leg = atIt ? "You are here" : first ? `${kmText(stop.km)} from you, ${how(byRoad)}` : `then ${kmText(stop.km)} ${how(byRoad)}`;
+    return h("li",
+      h("span.n", String(i + 1)),
+      h("div.split", h("h3", here.name), h("span.quiet", leg)),
+      h("ul.todo", BlanketRoute.addedUp(stop.tasks).map((g) => {
+        const what = count(g.quantity, g.item, g.size) + (g.runs.length > 1 ? ` in ${g.runs.length} bundles` : "");
+        return h("li",
+          h("span", g.task === "collect" ? `Collect ${what}` + (g.by === null ? "" : `, by ${time(g.by)}`) : g.task === "deliver" ? `Hand over ${what}` : `Bring back ${what}`),
+          g.task !== "deliver" && h("span.row", g.runs.map((r) => tag(r.bundle_id))));
+      })));
+  });
+  return h("section.way", { id: "route" },
+    h("div.split", h("h2", "Your route"),
+      h("b.number", { id: "route-total" }, `${allByRoad ? "" : "About "}${kmText(planned.total)} in all`)),
+    h("ol.stops", stops),
+    choose,
+    h("p.quiet", (planned.exact
+      ? "This is the shortest order for these stops by the distances shown. "
+      : "With this many stops this is a sensible order, though not always the shortest. ") +
+      "A bundle is collected before it is handed over. It does not know the traffic, or how much you can carry at once."));
+}
+
+/** Where a run's bundle is in the route, for its card: "Collect at stop 1, hand over at stop 3." */
+function stopsOf(r, planned) {
+  const words = { collect: "collect at", deliver: "hand over at", return: "bring back at" };
+  const parts = BlanketRoute.stopsFor(r).stops.map((s) => `${words[s.task]} stop ${planned.order.findIndex((o) => o.place === s.place) + 1}`);
+  return parts.length ? sentence(parts.join(", ")) + " of your route." : null;
+}
+
+function claimList(p, me, distance) {
   const groups = alike(ready().filter((b) => b.point_id === p.sk));
   if (!groups.length) return null;
-  return h("div.place", h("header", h("h3", p.name), h("span.quiet", p.area)),
+  return h("div.place", h("header", h("h3", p.name), h("span.quiet", [p.area, distance].filter(Boolean).join(" · "))),
     h("ul.lines", groups.map((group) => {
       const b = group[0];
       const id = ["to", p.sk, b.item, b.size, b.quantity].join("-");
@@ -673,8 +906,8 @@ function claimList(p, me) {
 const sendFor = (r) => (what, extra = {}) =>
   act(`/runs/${r.sk}/${what}`, { version: r.version, ...extra }, "run");
 
-function runCard(r) {
-  if (r.status === "returning") return leftoverCard(r);
+function runCard(r, inRoute) {
+  if (r.status === "returning") return leftoverCard(r, inRoute);
   const from = point(r.point_id), to = shelter(r.shelter_id);
   const picked = r.status === "picked_up";
   const minutes = Math.max(0, Math.ceil((r.expires_at - state.board.now) / 60));
@@ -686,10 +919,13 @@ function runCard(r) {
   const fine = whole(handed, 1, r.quantity);
   const deliver = async () => {
     const result = await send("deliver", { quantity: Number(handed) });
+    if (result?.ok) nowAt(r.shelter_id);
     if (result?.left_over_run_id) showRun(result.left_over_run_id);
   };
+  const andNowAt = (what, id) => async () => { if ((await send(what))?.ok) nowAt(id); };
   return h("section.run", { id: "run-card-" + r.sk },
     h("div.split", h("h2", sentence(count(r.quantity, r.item, r.size))), tag(r.bundle_id)),
+    inRoute && h("p.quiet.in-route", inRoute),
     h("ol.steps", { style: "list-style: none; margin: 0; padding: 0" },
       h("li.past", picked ? {} : { "aria-current": "step" }, "Claimed"),
       h(picked ? "li.past" : "li", picked ? { "aria-current": "step" } : {}, "Picked up"),
@@ -705,17 +941,17 @@ function runCard(r) {
             button("Mark delivered", deliver, "main", { disabled: state.busy || !fine, id: "deliver-" + r.sk })),
           !fine ? h("p.quiet", `Enter a number from 1 to ${r.quantity}.`)
             : Number(handed) < r.quantity && h("p.quiet", `You will still have the other ${r.quantity - handed}. Next you can take ${r.quantity - handed === 1 ? "it" : "them"} to another shelter, or back to ${from.name}.`),
-          h("div", button(`I brought it all back to ${from.name}`, () => send("cancel"), "plain", { id: "back-" + r.sk })))
+          h("div", button(`I brought it all back to ${from.name}`, andNowAt("cancel", r.point_id), "plain", { id: "back-" + r.sk })))
       : h("div.panel",
           h("p", `Pick it up by ${time(r.expires_at)}, ${minutes} ${minutes === 1 ? "minute" : "minutes"} from now.`),
           r.left_tag && h("p", `Take ${r.quantity} out of the bundle tagged ${r.bundle_id}. Leave the other ${r.left_quantity} there and write ${r.left_tag} on them.`),
           h("div.row",
-            button("I have picked it up", () => send("pickup"), "main", { id: "pickup-" + r.sk }),
+            button("I have picked it up", andNowAt("pickup", r.point_id), "main", { id: "pickup-" + r.sk }),
             button("Give up this claim", () => send("cancel"), "plain", { id: "giveup-" + r.sk }))));
 }
 
 /** What is left after a delivery. It is still with the volunteer, so it is not in stock. */
-function leftoverCard(r) {
+function leftoverCard(r, inRoute) {
   const from = point(r.point_id), last = shelter(r.from_shelter_id);
   const send = sendFor(r);
   const { offer } = r;
@@ -726,6 +962,7 @@ function leftoverCard(r) {
   };
   return h("section.run", { id: "run-card-" + r.sk },
     h("div.split", h("h2", `${sentence(count(r.quantity, r.item, r.size))} left over`), tag(r.bundle_id)),
+    inRoute && h("p.quiet.in-route", inRoute),
     h("p", `${last.name} did not take ${r.quantity === 1 ? "this" : "these"}, so you still have ${them}. ` +
       `${r.quantity === 1 ? "It counts" : "They count"} as on the road until you hand ${them} in.`),
     h("div.panel",
@@ -735,7 +972,8 @@ function leftoverCard(r) {
              onward, "main", { id: "onward-" + r.sk }))]
         : h("p.quiet", `No other shelter needs ${kind(r.item, r.size)} right now.`),
       h("p.quiet", `${offer ? "Or take" : "Take"} ${them} back to ${from.name} and write ${r.bundle_id} on the label.`),
-      h("div", button(`I brought ${them} back to ${from.name}`, () => send("cancel"), offer ? "plain" : "main", { id: "return-" + r.sk }))));
+      h("div", button(`I brought ${them} back to ${from.name}`, async () => { if ((await send("cancel"))?.ok) nowAt(r.point_id); },
+        offer ? "plain" : "main", { id: "return-" + r.sk }))));
 }
 
 function changeOfPlan(r, to, send) {
@@ -905,9 +1143,21 @@ function openScreen() {
 }
 // A tab from before profiles were kept apart may hold more than one sign-in. Keep the first.
 Object.keys(DASHBOARDS).filter((key) => state.me[key]).slice(1).forEach((key) => remember(key, null));
-addEventListener("hashchange", openScreen);
-addEventListener("scroll", () => { if (state.board) drawAlerts(); }, { passive: true });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-setInterval(() => { if (!document.hidden && !state.busy) refresh(); }, REFRESH_MS);
-openScreen();
-refresh({ force: true });
+function begin() {
+  addEventListener("hashchange", openScreen);
+  addEventListener("scroll", () => { if (state.board) drawAlerts(); }, { passive: true });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+  setInterval(() => { if (!document.hidden && !state.busy) refresh(); }, REFRESH_MS);
+  resumeWhere();
+  openScreen();
+  refresh({ force: true });
+}
+// index.html loads route.js before this file. A browser still holding an older copy of
+// index.html does not, so fetch it here before anything is drawn.
+if (typeof BlanketRoute === "object") begin();
+else {
+  document.head.append(h("script", {
+    src: "route.js", onload: begin,
+    onerror: () => main().replaceChildren(h("p", "Part of this page did not load. Reload the page to try again.")),
+  }));
+}
